@@ -1,0 +1,2 @@
+{"timestamp": "2025-10-25T18:56:17.553349", "type": "retrieval", "query_length": 10, "num_chunks_retrieved": 10, "retrieval_time_seconds": 0.45, "top_score": 0.89, "avg_score": 0.8533333333333334, "min_score": 0.82}
+{"timestamp": "2025-10-25T18:56:17.554394", "type": "llm_generation", "prompt_length": 500, "response_length": 200, "generation_time_seconds": 3.2, "success": true, "tokens_per_second": 62.5}

@@ -1,0 +1,468 @@
+"""
+Complete Privacy Analysis System (Version 2.0 - LLM-Powered)
+NOW USES LLM-BASED CONTEXTUAL SCORING INSTEAD OF REGEX PATTERNS
+"""
+
+from typing import Dict, Any, List, Optional
+from .rag_pipeline import PrivacyPolicyRAG
+from .llm_scorer import LLMPrivacyScorer  # NEW: Replaces risk_scorer
+from .explainer import PrivacyScoreExplainer  # NEW
+from .recommender import PrivacyRecommendationEngine  # NEW
+from .gdpr_compliance import GDPRComplianceChecker
+import json
+
+
+class CompletePrivacyAnalyzer:
+    """
+    Complete privacy policy analysis system with LLM-powered scoring.
+    Combines RAG Q&A, LLM contextual evaluation, and GDPR compliance.
+    """
+    
+    def __init__(self, llm_type: str = "ollama"):
+        """Initialize complete analyzer with LLM components."""
+        print("Initializing Complete Privacy Analyzer (V2 - LLM-Powered)...")
+        self.rag = PrivacyPolicyRAG(llm_type=llm_type)
+        self.scorer = LLMPrivacyScorer(llm_type=llm_type)  # NEW: LLM scorer
+        self.explainer = PrivacyScoreExplainer(llm_type=llm_type)  # NEW
+        self.recommender = PrivacyRecommendationEngine(llm_type=llm_type)  # NEW
+        self.gdpr_checker = GDPRComplianceChecker()
+        print("✅ Complete analyzer ready (V2 with LLM scoring)!\n")
+    
+    def analyze_question_with_risks(
+        self,
+        question: str,
+        top_k: int = 10,
+        company_filter: Optional[str] = None,
+        include_gdpr: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Answer question and analyze with LLM-based scoring.
+        
+        Args:
+            question: User's question
+            top_k: Number of chunks to retrieve
+            company_filter: Optional company filter
+            include_gdpr: Include GDPR compliance analysis
+        
+        Returns:
+            Complete response with answer, LLM scores, and GDPR compliance
+        """
+        print(f"🔍 Analyzing question with LLM scoring...")
+        
+        # Step 1: Get RAG response
+        rag_response = self.rag.ask_question(question, top_k, company_filter)
+        
+        if not rag_response['success']:
+            return rag_response
+        
+        # Step 2: Get retrieved chunks for analysis
+        retrieval_result = self.rag.retriever.retrieve_with_context_window(
+            query=question,
+            top_k=top_k,
+            company_filter=company_filter
+        )
+        
+        # Step 3: LLM-based scoring (NEW - replaces regex)
+        print(f"   🤖 LLM scoring {len(retrieval_result['chunks'])} chunks...")
+        
+        # Get GDPR context if enabled
+        gdpr_context = None
+        if include_gdpr:
+            gdpr_context = self._get_gdpr_context(retrieval_result['chunks'][:3])
+        
+        # Score with LLM
+        llm_scores = self.scorer.score_policy_chunks(
+            retrieval_result['chunks'],
+            gdpr_context=gdpr_context
+        )
+        
+        # Step 4: GDPR Analysis
+        gdpr_compliance = None
+        if include_gdpr and retrieval_result['chunks']:
+            print(f"   ⚖️ Comparing against GDPR requirements...")
+            gdpr_compliance = self._analyze_gdpr_compliance(
+                retrieval_result['chunks'],
+                company_filter
+            )
+        
+        print(f"   ✅ Analysis complete\n")
+        
+        return {
+            "success": True,
+            "question": question,
+            "answer": rag_response['answer'],
+            "sources": rag_response['sources'],
+            "user_actions": rag_response['user_actions'],
+            "scoring": {
+                "overall_score": llm_scores['overall_score'],
+                "grade": llm_scores['grade'],
+                "category_scores": llm_scores['category_scores'],
+                "total_categories": llm_scores['total_categories_evaluated']
+            },
+            "gdpr_compliance": gdpr_compliance,
+            "metadata": rag_response['retrieval_metadata']
+        }
+    
+    def comprehensive_policy_analysis(
+        self,
+        company_filter: Optional[str] = None,
+        top_k: int = 30
+    ) -> Dict[str, Any]:
+        """
+        Perform comprehensive analysis with LLM scoring and full reporting.
+        
+        Args:
+            company_filter: Optional company to analyze
+            top_k: Number of chunks to analyze
+        
+        Returns:
+            Complete analysis report with LLM scores, GDPR, and recommendations
+        """
+        company_text = f" for {company_filter}" if company_filter else ""
+        print(f"📊 Performing comprehensive privacy analysis{company_text}...")
+        
+        # Step 1: Get broad context from RAG
+        print("   🤖 Running LLM-based risk analysis...")
+        rag_analysis = self.rag.analyze_risks(company_filter, top_k)
+        
+        if not rag_analysis['success']:
+            return rag_analysis
+        
+        # Step 2: Get all relevant chunks
+        broad_query = "privacy policy data collection sharing retention rights security consent tracking"
+        retrieval_result = self.rag.retriever.retrieve_with_context_window(
+            query=broad_query,
+            top_k=top_k,
+            company_filter=company_filter
+        )
+        
+        # Step 3: LLM-based scoring (NEW - replaces rule-based)
+        print(f"   🤖 LLM scoring {len(retrieval_result['chunks'])} chunks...")
+        
+        # Get GDPR context for scoring
+        gdpr_context = self._get_gdpr_context(retrieval_result['chunks'][:5])
+        
+        llm_scores = self.scorer.score_policy_chunks(
+            retrieval_result['chunks'],
+            gdpr_context=gdpr_context
+        )
+        
+        # Step 4: GDPR COMPLIANCE ANALYSIS
+        print(f"   ⚖️ Analyzing GDPR compliance...")
+        gdpr_analysis = self.gdpr_checker.compare_policy_against_gdpr(
+            policy_chunks=retrieval_result['chunks'],
+            company_name=company_filter or "All Companies"
+        )
+        
+        # Step 5: Calculate combined compliance score
+        combined_compliance = self._calculate_combined_compliance(
+            base_compliance=llm_scores['overall_score'],
+            gdpr_score=gdpr_analysis['compliance_score']
+        )
+        
+        # Step 6: Generate explanations (NEW)
+        print(f"   📝 Generating explanations...")
+        explanation = self.explainer.explain_score(
+            llm_scores,
+            company_filter or "All Companies",
+            retrieve_evidence=False
+        )
+        
+        # Step 7: Generate recommendations (NEW)
+        print(f"   💡 Generating recommendations...")
+        recommendations = self.recommender.generate_recommendations(
+            llm_scores,
+            explanation,
+            company_filter or "All Companies"
+        )
+        
+        # Step 8: Create executive summary
+        summary = self._create_executive_summary(
+            llm_scores,
+            gdpr_analysis,
+            combined_compliance,
+            retrieval_result['chunks']
+        )
+        
+        print(f"   ✅ Comprehensive analysis complete\n")
+        
+        return {
+            "success": True,
+            "company": company_filter,
+            "executive_summary": summary,
+            "compliance": {
+                "llm_score": llm_scores['overall_score'],
+                "gdpr_score": gdpr_analysis['compliance_score'],
+                "combined_score": combined_compliance['final_score'],
+                "grade": combined_compliance['grade'],
+                "category_scores": llm_scores['category_scores']
+            },
+            "detailed_analysis": {
+                "category_evaluations": llm_scores['detailed_evaluations'],
+                "explanation": explanation,
+                "low_score_analysis": self.explainer.explain_low_scores(llm_scores, threshold=60)
+            },
+            "gdpr_compliance": {
+                "articles_referenced": gdpr_analysis['gdpr_articles_referenced'],
+                "compliance_score": gdpr_analysis['compliance_score'],
+                "coverage_by_chapter": gdpr_analysis['compliance_areas'],
+                "missing_critical_areas": gdpr_analysis['missing_areas'][:5],
+                "comparison_vs_best_practices": self.explainer.compare_with_best_practices(llm_scores)
+            },
+            "recommendations": {
+                "critical_actions": recommendations['critical_actions'],
+                "high_priority": recommendations['high_priority'],
+                "gdpr_compliance": recommendations['gdpr_compliance'],
+                "quick_wins": recommendations['quick_wins'],
+                "implementation_roadmap": recommendations['implementation_roadmap']
+            },
+            "metadata": {
+                "chunks_analyzed": len(retrieval_result['chunks']),
+                "companies_covered": retrieval_result['sources']
+            }
+        }
+    
+    def compare_companies_with_scores(
+        self,
+        question: str,
+        companies: List[str],
+        top_k: int = 5
+    ) -> Dict[str, Any]:
+        """
+        Compare companies with LLM-based scoring.
+        
+        Args:
+            question: Aspect to compare
+            companies: List of company names
+            top_k: Chunks per company
+        
+        Returns:
+            Comparison with LLM scores
+        """
+        print(f"⚖️ Comparing {len(companies)} companies with LLM scoring...")
+        
+        comparison = self.rag.compare_companies(question, companies, top_k)
+        
+        if not comparison['success']:
+            return comparison
+        
+        company_scores = {}
+        for company in companies:
+            print(f"   📊 Scoring {company}...")
+            
+            result = self.rag.retriever.retrieve_with_context_window(
+                query=question,
+                top_k=top_k,
+                company_filter=company
+            )
+            
+            if result['chunks']:
+                # Score with LLM
+                scores = self.scorer.score_policy_chunks(result['chunks'])
+                
+                company_scores[company] = {
+                    "overall_score": scores['overall_score'],
+                    "grade": scores['grade'],
+                    "total_categories": scores['total_categories_evaluated'],
+                    "category_scores": {
+                        cat: data['score']
+                        for cat, data in scores['category_scores'].items()
+                    }
+                }
+            else:
+                company_scores[company] = {
+                    "overall_score": None,
+                    "grade": "N/A",
+                    "total_categories": 0,
+                    "category_scores": {}
+                }
+        
+        # Rank by overall score
+        ranked = sorted(
+            [(c, s) for c, s in company_scores.items() if s['overall_score'] is not None],
+            key=lambda x: x[1]['overall_score'],
+            reverse=True
+        )
+        
+        print(f"   ✅ Comparison complete\n")
+        
+        return {
+            "success": True,
+            "comparison_question": question,
+            "companies_compared": companies,
+            "comparison_data": comparison['comparison_data'],
+            "company_scores": company_scores,
+            "ranking": [
+                {
+                    "rank": i + 1,
+                    "company": company,
+                    "overall_score": scores['overall_score'],
+                    "grade": scores['grade']
+                }
+                for i, (company, scores) in enumerate(ranked)
+            ],
+            "best_company": ranked[0][0] if ranked else None,
+            "worst_company": ranked[-1][0] if ranked else None
+        }
+    
+    # ========== HELPER METHODS ==========
+    
+    def _get_gdpr_context(self, chunks: List[Dict]) -> List[Dict]:
+        """Get relevant GDPR context for chunks."""
+        try:
+            # Take first chunk text as representative
+            if not chunks:
+                return []
+            
+            sample_text = chunks[0].get('text', '')[:500]
+            
+            # Find relevant GDPR articles
+            gdpr_articles = self.gdpr_checker.find_relevant_gdpr_articles(
+                sample_text,
+                top_k=3
+            )
+            
+            return gdpr_articles
+        except Exception as e:
+            print(f"   ⚠️ GDPR context retrieval failed: {e}")
+            return []
+    
+    def _analyze_gdpr_compliance(
+        self,
+        chunks: List[Dict],
+        company_name: Optional[str]
+    ) -> Dict[str, Any]:
+        """Quick GDPR compliance check for retrieved chunks."""
+        try:
+            # Combine chunk texts
+            combined_text = " ".join([c['text'][:500] for c in chunks[:5]])
+            
+            # Quick GDPR check
+            gdpr_check = self.gdpr_checker.quick_gdpr_check(combined_text, top_k=3)
+            
+            return {
+                "relevant_articles": gdpr_check['relevant_gdpr_articles'],
+                "compliance_notes": gdpr_check['compliance_notes'],
+                "summary": f"Policy addresses {len(gdpr_check['relevant_gdpr_articles'])} key GDPR areas"
+            }
+        except Exception as e:
+            print(f"   ⚠️ GDPR analysis failed: {e}")
+            return None
+    
+    def _calculate_combined_compliance(
+        self,
+        base_compliance: float,
+        gdpr_score: float
+    ) -> Dict[str, Any]:
+        """
+        Combine LLM score with GDPR score.
+        
+        Weighting:
+        - LLM contextual score: 60%
+        - GDPR compliance: 40%
+        """
+        final_score = (base_compliance * 0.6) + (gdpr_score * 0.4)
+        
+        # Calculate grade
+        if final_score >= 90:
+            grade = "A (Excellent)"
+        elif final_score >= 80:
+            grade = "B (Good)"
+        elif final_score >= 70:
+            grade = "C (Fair)"
+        elif final_score >= 60:
+            grade = "D (Poor)"
+        else:
+            grade = "F (Failing)"
+        
+        return {
+            "final_score": round(final_score, 1),
+            "grade": grade,
+            "llm_weight": 0.6,
+            "gdpr_weight": 0.4
+        }
+    
+    def _create_executive_summary(
+        self,
+        llm_scores: Dict,
+        gdpr_analysis: Dict,
+        combined_compliance: Dict,
+        chunks: List[Dict]
+    ) -> str:
+        """Create executive summary with LLM scores."""
+        companies = list(set(c['company'] for c in chunks))
+        company_text = companies[0] if len(companies) == 1 else f"{len(companies)} companies"
+        
+        # Count severity levels from LLM scores
+        category_scores = llm_scores.get('category_scores', {})
+        critical = sum(1 for d in category_scores.values() if d.get('severity') == 'CRITICAL')
+        high = sum(1 for d in category_scores.values() if d.get('severity') == 'HIGH')
+        
+        summary = f"""
+Privacy Policy Analysis Summary for {company_text}
+
+Overall Assessment: {combined_compliance['grade']}
+LLM Contextual Score: {llm_scores['overall_score']}/100
+GDPR Compliance Score: {gdpr_analysis.get('compliance_score', 0)}/100
+Combined Score: {combined_compliance['final_score']}/100
+
+Risk Overview:
+- Categories evaluated: {llm_scores['total_categories_evaluated']}
+- Critical severity: {critical}
+- High severity: {high}
+- GDPR articles referenced: {gdpr_analysis.get('gdpr_articles_referenced', 0)}
+
+Key Findings:
+"""
+        
+        # Add top 3 concerns
+        sorted_cats = sorted(
+            category_scores.items(),
+            key=lambda x: x[1]['score']
+        )
+        
+        for i, (cat, data) in enumerate(sorted_cats[:3], 1):
+            summary += f"{i}. {cat}: {data['score']:.0f}/100 ({data['severity']}) - {data['reasoning'][:80]}...\n"
+        
+        return summary.strip()
+
+
+# Test function
+if __name__ == "__main__":
+    print("="*70)
+    print("COMPLETE ANALYSIS V2 TEST (LLM-Powered)")
+    print("="*70 + "\n")
+    
+    analyzer = CompletePrivacyAnalyzer(llm_type="ollama")
+    
+    companies = analyzer.rag.get_available_companies()
+    test_company = companies[0] if companies else None
+    
+    print(f"Testing with: {test_company}\n")
+    
+    result = analyzer.comprehensive_policy_analysis(
+        company_filter=test_company,
+        top_k=15
+    )
+    
+    if result['success']:
+        print("✅ Analysis Complete\n")
+        print("="*70)
+        print("SCORES")
+        print("="*70)
+        print(f"LLM Score: {result['compliance']['llm_score']}/100")
+        print(f"GDPR Score: {result['compliance']['gdpr_score']}/100")
+        print(f"Combined: {result['compliance']['combined_score']}/100")
+        print(f"Grade: {result['compliance']['grade']}")
+        
+        print("\n" + "="*70)
+        print("RECOMMENDATIONS")
+        print("="*70)
+        print(f"Critical Actions: {len(result['recommendations']['critical_actions'])}")
+        print(f"Quick Wins: {len(result['recommendations']['quick_wins'])}")
+    else:
+        print(f"❌ Error: {result.get('error')}")
+    
+    print("\n" + "="*70)
+    print("✅ Test Complete!")
+    print("="*70)

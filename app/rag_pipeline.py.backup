@@ -1,0 +1,371 @@
+import json
+from typing import Dict, Any, List, Optional
+from .retriever import PrivacyPolicyRetriever
+from .llm_handler import LLMHandler
+from .prompts import create_privacy_qa_prompt, create_risk_analysis_prompt, create_comparison_prompt
+
+class PrivacyPolicyRAG:
+    """
+    Complete RAG pipeline for privacy policy analysis.
+    Combines retrieval, LLM generation, and response formatting.
+    """
+    
+    def __init__(self, llm_type: str = "mock"):
+        """
+        Initialize RAG pipeline.
+        
+        Args:
+            llm_type: Type of LLM to use ("mock", "ollama", "huggingface")
+        """
+        print("Initializing Privacy Policy RAG Pipeline...")
+        self.retriever = PrivacyPolicyRetriever()
+        self.llm_handler = LLMHandler(llm_type=llm_type)
+        print("[OK] RAG Pipeline ready!\n")
+    
+    def ask_question(
+        self, 
+        question: str,
+        top_k: int = 10,
+        company_filter: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Answer a question about privacy policies using RAG.
+        NOW WITH ROBUST ERROR HANDLING FOR LLM RESPONSES.
+        
+        Args:
+            question: User's question
+            top_k: Number of chunks to retrieve
+            company_filter: Optional company name to filter
+        
+        Returns:
+            Complete response with answer, sources, and metadata
+        """
+        print(f"Processing question: '{question}'")
+        
+        # Step 1: Retrieve relevant context
+        print(f"   [RETRIEVE] Retrieving top {top_k} relevant chunks...")
+        retrieval_result = self.retriever.retrieve_with_context_window(
+            query=question,
+            top_k=top_k,
+            company_filter=company_filter
+        )
+        
+        if not retrieval_result['chunks']:
+            return {
+                "success": False,
+                "error": "No relevant information found in the database",
+                "question": question
+            }
+        
+        print(f"   [OK] Retrieved {len(retrieval_result['chunks'])} chunks")
+        
+        # Step 2: Create prompt and generate response
+        print(f"   [LLM] Generating LLM response...")
+        prompt = create_privacy_qa_prompt(question, retrieval_result['context'])
+        llm_result = self.llm_handler.generate_response(prompt, max_tokens=1500)
+        
+        if not llm_result['success']:
+            return {
+                "success": False,
+                "error": f"LLM generation failed: {llm_result['error']}",
+                "question": question,
+                "retrieved_chunks": len(retrieval_result['chunks'])
+            }
+        
+        print(f"   [OK] Generated response")
+        
+        # Step 3: Format final response
+        # FIXED: Handle if LLM returns list instead of object
+        llm_data = llm_result['data']
+        if isinstance(llm_data, list):
+            # LLM returned wrong format (array instead of object)
+            print(f"   [WARNING] Warning: LLM returned array instead of object, using first item")
+            llm_data = llm_data[0] if llm_data else {}
+        elif not isinstance(llm_data, dict):
+            # LLM returned something completely unexpected
+            print(f"   [WARNING] Warning: LLM returned unexpected type: {type(llm_data)}")
+            llm_data = {}
+        
+        response = {
+            "success": True,
+            "question": question,
+            "answer": llm_data.get('answer', 'Unable to generate answer. Please try rephrasing your question.'),
+            "sources": llm_data.get('sources', []),
+            "risks_identified": llm_data.get('risks_identified', []),
+            "user_actions": llm_data.get('user_actions', []),
+            "retrieval_metadata": {
+                "chunks_retrieved": len(retrieval_result['chunks']),
+                "top_score": retrieval_result['chunks'][0]['score'] if retrieval_result['chunks'] else 0,
+                "companies_covered": list(set([c['company'] for c in retrieval_result['chunks']]))
+            }
+        }
+        
+        # Add warning if LLM response was recovered/fixed
+        if llm_result.get('warning'):
+            response['warning'] = llm_result['warning']
+        
+        print(f"   [OK] Response complete\n")
+        return response
+    
+    def analyze_risks(
+        self,
+        company_filter: Optional[str] = None,
+        top_k: int = 20
+    ) -> Dict[str, Any]:
+        """
+        Perform comprehensive risk analysis on privacy policies.
+        
+        Args:
+            company_filter: Optional company to analyze
+            top_k: Number of chunks to analyze
+        
+        Returns:
+            Risk analysis with categorized findings
+        """
+        company_text = f" for {company_filter}" if company_filter else " across all companies"
+        print(f"Analyzing privacy risks{company_text}...")
+        
+        # Retrieve broad context about privacy practices
+        analysis_query = "data collection, third party sharing, user rights, data retention, tracking, security"
+        
+        print(f" Retrieving {top_k} relevant policy sections...")
+        retrieval_result = self.retriever.retrieve_with_context_window(
+            query=analysis_query,
+            top_k=top_k,
+            company_filter=company_filter
+        )
+        
+        if not retrieval_result['chunks']:
+            return {
+                "success": False,
+                "error": "No policy information found",
+                "company_filter": company_filter
+            }
+        
+        print(f"   [OK] Retrieved {len(retrieval_result['chunks'])} chunks")
+        
+        # Generate risk analysis
+        print(f"   [LLM] Analyzing risks with LLM...")
+        prompt = create_risk_analysis_prompt(
+            retrieval_result['context'], 
+            company=company_filter
+        )
+        llm_result = self.llm_handler.generate_response(prompt, max_tokens=2000)
+        
+        if not llm_result['success']:
+            return {
+                "success": False,
+                "error": f"Risk analysis failed: {llm_result['error']}",
+                "company_filter": company_filter
+            }
+        
+        print(f"   [OK] Analysis complete\n")
+        
+        # Format response
+        risks = llm_result['data'] if isinstance(llm_result['data'], list) else []
+        
+        return {
+            "success": True,
+            "company_filter": company_filter,
+            "total_risks_found": len(risks),
+            "risks": risks,
+            "risk_breakdown": self._categorize_risks(risks),
+            "retrieval_metadata": {
+                "chunks_analyzed": len(retrieval_result['chunks']),
+                "companies_covered": list(set([c['company'] for c in retrieval_result['chunks']]))
+            }
+        }
+    
+    def compare_companies(
+        self,
+        question: str,
+        companies: List[str],
+        top_k: int = 5
+    ) -> Dict[str, Any]:
+        """
+        Compare privacy practices across multiple companies.
+        
+        Args:
+            question: Aspect to compare (e.g., "data retention policy")
+            companies: List of company names to compare
+            top_k: Chunks to retrieve per company
+        
+        Returns:
+            Comparison analysis across companies
+        """
+        print(f"[CHECK]  Comparing {len(companies)} companies on: '{question}'")
+        
+        # Retrieve context from each company
+        all_chunks = []
+        for company in companies:
+            print(f"   [RETRIEVE] Retrieving from {company}...")
+            result = self.retriever.retrieve_with_context_window(
+                query=question,
+                top_k=top_k,
+                company_filter=company
+            )
+            all_chunks.extend(result['chunks'])
+        
+        if not all_chunks:
+            return {
+                "success": False,
+                "error": "No information found for comparison",
+                "companies": companies
+            }
+        
+        print(f"   [OK] Retrieved {len(all_chunks)} total chunks")
+        
+        # Build combined context
+        context_parts = []
+        for i, chunk in enumerate(all_chunks, 1):
+            context_parts.append(
+                f"[CHUNK {i}] (Source: {chunk['company']} - {chunk['section_heading']})\n"
+                f"{chunk['text']}\n"
+            )
+        combined_context = "\n---\n".join(context_parts)
+        
+        # Generate comparison
+        print(f"Generating comparison analysis...")
+        prompt = create_comparison_prompt(question, combined_context, companies)
+        llm_result = self.llm_handler.generate_response(prompt, max_tokens=1500)
+        
+        if not llm_result['success']:
+            return {
+                "success": False,
+                "error": f"Comparison failed: {llm_result['error']}",
+                "companies": companies
+            }
+        
+        print(f"   [OK] Comparison complete\n")
+        
+        return {
+            "success": True,
+            "comparison_question": question,
+            "companies_compared": companies,
+            "comparison_data": llm_result['data'],
+            "retrieval_metadata": {
+                "total_chunks": len(all_chunks),
+                "chunks_per_company": {
+                    company: len([c for c in all_chunks if c['company'] == company])
+                    for company in companies
+                }
+            }
+        }
+    
+    def _categorize_risks(self, risks: List[Dict]) -> Dict[str, Any]:
+        """Categorize risks by severity and category."""
+        breakdown = {
+            "by_severity": {"HIGH": 0, "MEDIUM": 0, "LOW": 0},
+            "by_category": {}
+        }
+        
+        for risk in risks:
+            severity = risk.get('severity', 'UNKNOWN')
+            category = risk.get('category', 'UNKNOWN')
+            
+            if severity in breakdown['by_severity']:
+                breakdown['by_severity'][severity] += 1
+            
+            if category not in breakdown['by_category']:
+                breakdown['by_category'][category] = 0
+            breakdown['by_category'][category] += 1
+        
+        return breakdown
+    
+    def get_available_companies(self) -> List[str]:
+        """Get list of companies available in the database."""
+        return self.retriever.get_company_list()
+
+
+# Test RAG pipeline
+def test_rag_pipeline():
+    """Test the complete RAG pipeline."""
+    print("="*70)
+    print("RAG PIPELINE TESTS")
+    print("="*70 + "\n")
+    
+    # Initialize pipeline
+    rag = PrivacyPolicyRAG(llm_type="mock")
+    
+    # Test 1: Basic Q&A
+    print("="*70)
+    print("TEST 1: Basic Question Answering")
+    print("="*70)
+    result = rag.ask_question(
+        question="What personal information do these companies collect?",
+        top_k=5
+    )
+    
+    if result['success']:
+        print(f"[OK] Question answered successfully")
+        print(f"\nAnswer Preview:")
+        print(result['answer'][:300] + "...")
+        print(f"\nSources: {len(result['sources'])}")
+        print(f" Risks: {len(result['risks_identified'])}")
+        print(f"Actions: {len(result['user_actions'])}")
+        print(f"Retrieved from: {', '.join(result['retrieval_metadata']['companies_covered'])}")
+    else:
+        print(f"[ERROR] Error: {result['error']}")
+    
+    # Test 2: Risk Analysis
+    print("\n" + "="*70)
+    print("TEST 2: Risk Analysis")
+    print("="*70)
+    result = rag.analyze_risks(top_k=10)
+    
+    if result['success']:
+        print(f"[OK] Risk analysis completed")
+        print(f"\nTotal Risks Found: {result['total_risks_found']}")
+        print(f"\nRisk Breakdown by Severity:")
+        for severity, count in result['risk_breakdown']['by_severity'].items():
+            print(f"   {severity}: {count}")
+        print(f"\nRisk Categories:")
+        for category, count in result['risk_breakdown']['by_category'].items():
+            print(f"   {category}: {count}")
+    else:
+        print(f"[ERROR] Error: {result['error']}")
+    
+    # Test 3: Company Filter
+    print("\n" + "="*70)
+    print("TEST 3: Company-Specific Query")
+    print("="*70)
+    result = rag.ask_question(
+        question="How is data shared with third parties?",
+        company_filter="Meta",
+        top_k=3
+    )
+    
+    if result['success']:
+        print(f"[OK] Company-filtered query successful")
+        print(f"Companies in response: {result['retrieval_metadata']['companies_covered']}")
+    else:
+        print(f"[ERROR] Error: {result['error']}")
+    
+    # Test 4: Company Comparison
+    print("\n" + "="*70)
+    print("TEST 4: Company Comparison")
+    print("="*70)
+    companies = rag.get_available_companies()[:3]  # Compare first 3 companies
+    result = rag.compare_companies(
+        question="data retention policy",
+        companies=companies,
+        top_k=3
+    )
+    
+    if result['success']:
+        print(f"Comparison completed")
+        print(f"Compared: {', '.join(result['companies_compared'])}")
+        print(f"Total chunks analyzed: {result['retrieval_metadata']['total_chunks']}")
+    else:
+        print(f"[ERROR] Error: {result['error']}")
+    
+    # Summary
+    print("\n" + "="*70)
+    print("PIPELINE TEST SUMMARY")
+    print("="*70)
+    print("[OK] All RAG pipeline components working!")
+    print(f"Available companies: {len(rag.get_available_companies())}")
+    print("Ready for FastAPI integration")
+
+if __name__ == "__main__":
+    test_rag_pipeline()

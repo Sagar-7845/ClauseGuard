@@ -1,0 +1,497 @@
+"""
+Enhanced Recommendation Engine
+Provides SPECIFIC recommendations for Users AND Stakeholders
+"""
+
+import json
+from typing import Dict, List, Any, Optional
+from .llm_handler import LLMHandler
+from .gdpr_compliance import GDPRComplianceChecker
+
+
+class PrivacyRecommendationEngine:
+    """
+    Generates DETAILED, SPECIFIC recommendations for:
+    1. Users - How to protect themselves
+    2. Stakeholders - How to improve their policies
+    """
+    
+    def __init__(self, llm_type: str = "ollama"):
+        """Initialize recommendation engine."""
+        print("Initializing Enhanced Recommendation Engine...")
+        self.llm = LLMHandler(llm_type=llm_type)
+        self.gdpr_checker = GDPRComplianceChecker()
+        print("✅ Recommender ready!\n")
+    
+    def generate_recommendations(
+        self,
+        score_result: Dict[str, Any],
+        explanation_result: Dict[str, Any],
+        company: str
+    ) -> Dict[str, Any]:
+        """
+        Generate COMPREHENSIVE recommendations.
+        
+        Returns:
+            - user_recommendations: What users should do
+            - stakeholder_recommendations: How company should improve
+            - risky_clauses: Specific problematic clauses
+        """
+        print(f"💡 Generating detailed recommendations for {company}...")
+        
+        overall_score = score_result.get('overall_score', 0)
+        category_scores = score_result.get('category_scores', {})
+        
+        # 1. Identify risky clauses
+        risky_clauses = self._identify_risky_clauses(category_scores, company)
+        
+        # 2. Generate USER recommendations
+        user_recs = self._generate_user_recommendations(risky_clauses, company)
+        
+        # 3. Generate STAKEHOLDER recommendations
+        stakeholder_recs = self._generate_stakeholder_recommendations(
+            risky_clauses, 
+            category_scores,
+            overall_score,
+            company
+        )
+        
+        # 4. Generate improvement roadmap
+        roadmap = self._create_improvement_roadmap(stakeholder_recs)
+        
+        print(f"   ✅ Generated recommendations for users and stakeholders\n")
+        
+        return {
+            "company": company,
+            "overall_score": overall_score,
+            "total_risky_clauses": len(risky_clauses),
+            "risky_clauses": risky_clauses,
+            "user_recommendations": user_recs,
+            "stakeholder_recommendations": stakeholder_recs,
+            "implementation_roadmap": roadmap
+        }
+    
+    def _identify_risky_clauses(
+        self,
+        category_scores: Dict[str, Any],
+        company: str
+    ) -> List[Dict]:
+        """
+        Identify specific risky clauses from low-scoring categories.
+        """
+        risky_clauses = []
+        
+        for category, score_data in category_scores.items():
+            if score_data['score'] < 60 or score_data.get('severity') in ['CRITICAL', 'HIGH']:
+                risky_clauses.append({
+                    "clause_number": len(risky_clauses) + 1,
+                    "category": category,
+                    "score": score_data['score'],
+                    "severity": score_data.get('severity', 'MEDIUM'),
+                    "problematic_text": score_data.get('evidence', 'No evidence available'),
+                    "why_risky": score_data.get('reasoning', 'No reasoning provided'),
+                    "potential_harm": self._describe_harm(category, score_data['score']),
+                    "gdpr_violation": self._check_gdpr_violation(
+                        category, 
+                        score_data.get('gdpr_articles', [])
+                    )
+                })
+        
+        return risky_clauses
+    
+    def _generate_user_recommendations(
+        self,
+        risky_clauses: List[Dict],
+        company: str
+    ) -> Dict[str, Any]:
+        """
+        Generate SPECIFIC recommendations for USERS.
+        
+        Format: Point-by-point, clause-by-clause advice
+        """
+        user_recs = {
+            "summary": f"⚠️ {len(risky_clauses)} risky clauses identified in {company}'s policy",
+            "immediate_actions": [],
+            "protective_measures": [],
+            "clause_by_clause_advice": []
+        }
+        
+        # Immediate actions (general)
+        if any(c['severity'] == 'CRITICAL' for c in risky_clauses):
+            user_recs["immediate_actions"].append({
+                "priority": "CRITICAL",
+                "action": "Review and limit data sharing permissions immediately",
+                "reason": "Critical privacy risks detected"
+            })
+        
+        user_recs["immediate_actions"].extend([
+            {
+                "priority": "HIGH",
+                "action": "Check your privacy settings in your account",
+                "how_to": f"Log into {company} → Settings → Privacy → Review all options"
+            },
+            {
+                "priority": "MEDIUM",
+                "action": "Request a copy of your data",
+                "how_to": f"Exercise your right to access data under GDPR Article 15"
+            }
+        ])
+        
+        # Clause-specific advice
+        for clause in risky_clauses:
+            advice = {
+                "clause": f"Clause {clause['clause_number']}: {clause['category']}",
+                "risk_level": clause['severity'],
+                "what_it_means": clause['why_risky'],
+                "potential_harm": clause['potential_harm'],
+                "what_you_should_do": self._get_user_action(clause),
+                "how_to_protect_yourself": self._get_protection_steps(clause)
+            }
+            user_recs["clause_by_clause_advice"].append(advice)
+        
+        # General protective measures
+        user_recs["protective_measures"] = [
+            "Use privacy-focused browser extensions (uBlock Origin, Privacy Badger)",
+            "Enable 'Do Not Track' in browser settings",
+            "Regularly review and delete old data",
+            "Use separate email addresses for different services",
+            "Enable two-factor authentication for account security"
+        ]
+        
+        return user_recs
+    
+    def _generate_stakeholder_recommendations(
+        self,
+        risky_clauses: List[Dict],
+        category_scores: Dict[str, Any],
+        overall_score: float,
+        company: str
+    ) -> Dict[str, Any]:
+        """
+        Generate SPECIFIC recommendations for STAKEHOLDERS.
+        
+        Format: Detailed policy improvement suggestions
+        """
+        stakeholder_recs = {
+            "executive_summary": self._create_stakeholder_summary(overall_score, risky_clauses),
+            "critical_fixes": [],
+            "gdpr_compliance_actions": [],
+            "policy_rewrites": [],
+            "business_benefits": []
+        }
+        
+        # Critical fixes (immediate)
+        for clause in risky_clauses:
+            if clause['severity'] in ['CRITICAL', 'HIGH']:
+                stakeholder_recs["critical_fixes"].append({
+                    "clause_number": clause['clause_number'],
+                    "category": clause['category'],
+                    "current_issue": clause['why_risky'],
+                    "current_text": clause['problematic_text'][:200],
+                    "recommended_change": self._get_recommended_rewrite(clause),
+                    "gdpr_compliance": clause['gdpr_violation'],
+                    "timeline": "Immediate (0-30 days)" if clause['severity'] == 'CRITICAL' else "Short-term (1-3 months)",
+                    "estimated_score_improvement": self._estimate_improvement(clause)
+                })
+        
+        # GDPR-specific actions
+        stakeholder_recs["gdpr_compliance_actions"] = self._generate_gdpr_actions(risky_clauses)
+        
+        # Business benefits of improving
+        stakeholder_recs["business_benefits"] = [
+            {
+                "benefit": "Increased User Trust",
+                "impact": "Users are 3x more likely to engage with transparent privacy policies",
+                "metric": "User retention +15-25%"
+            },
+            {
+                "benefit": "Reduced Legal Risk",
+                "impact": "GDPR-compliant policies avoid fines up to €20M or 4% of revenue",
+                "metric": "Legal risk reduction"
+            },
+            {
+                "benefit": "Competitive Advantage",
+                "impact": "Privacy-first policies differentiate from competitors",
+                "metric": "Brand value increase"
+            }
+        ]
+        
+        return stakeholder_recs
+    
+    def _get_user_action(self, clause: Dict) -> str:
+        """Get specific user action for a risky clause."""
+        category = clause['category']
+        
+        actions = {
+            "Data Collection": "Limit data collection by disabling optional data sharing in settings",
+            "Third-Party Sharing": "Opt out of data sharing with third parties via privacy settings",
+            "Data Retention": "Request deletion of old data you no longer need",
+            "User Rights & Control": "Exercise your right to access and download your data",
+            "Consent Mechanisms": "Review and withdraw consent for non-essential data processing",
+            "Tracking & Profiling": "Disable tracking and targeted advertising",
+            "Security Measures": "Enable additional security features like 2FA",
+            "Children's Privacy": "Ensure parental controls are enabled if applicable",
+            "Cross-Border Transfers": "Check where your data is stored and consider local alternatives",
+            "Transparency": "Request clarification from the company on unclear terms"
+        }
+        
+        return actions.get(category, "Review this section carefully and contact the company for clarification")
+    
+    def _get_protection_steps(self, clause: Dict) -> List[str]:
+        """Get step-by-step protection guidance."""
+        category = clause['category']
+        
+        steps = {
+            "Third-Party Sharing": [
+                "1. Go to Privacy Settings in your account",
+                "2. Look for 'Data Sharing' or 'Third-Party Access' section",
+                "3. Disable sharing with advertising partners",
+                "4. Review connected apps and remove unnecessary ones",
+                "5. Enable 'Ask before sharing' if available"
+            ],
+            "Data Collection": [
+                "1. Review what data is collected in Privacy Policy",
+                "2. Provide only required information",
+                "3. Use privacy-focused alternatives when possible",
+                "4. Regularly audit collected data",
+                "5. Request deletion of unnecessary data"
+            ],
+            "Tracking & Profiling": [
+                "1. Disable 'Personalized Advertising' in settings",
+                "2. Clear cookies and tracking data regularly",
+                "3. Use browser private/incognito mode",
+                "4. Install tracker-blocking extensions",
+                "5. Use a VPN to mask your location"
+            ]
+        }
+        
+        return steps.get(category, [
+            "1. Review the relevant policy section",
+            "2. Contact company privacy team for clarification",
+            "3. Exercise your data rights (access, deletion)",
+            "4. Monitor your account regularly",
+            "5. Consider alternative services with better privacy"
+        ])
+    
+    def _get_recommended_rewrite(self, clause: Dict) -> Dict[str, str]:
+        """Get recommended policy rewrite for stakeholders."""
+        category = clause['category']
+        
+        rewrites = {
+            "Third-Party Sharing": {
+                "before": "We may share your information with third-party partners.",
+                "after": "We only share your information with third parties when you explicitly opt-in. You can view and manage all third-party sharing in your privacy settings. We never sell your data.",
+                "key_changes": "Added opt-in requirement, transparency, and no-sale guarantee"
+            },
+            "Data Collection": {
+                "before": "We collect information to improve our services.",
+                "after": "We collect only the minimum data necessary: [specific list]. Each data type is used for [specific purpose]. You can opt out of optional data collection in settings.",
+                "key_changes": "Specified exact data collected, purposes, and opt-out options"
+            },
+            "User Rights & Control": {
+                "before": "You can contact us to delete your data.",
+                "after": "You have the right to access, download, and delete your data at any time. Use our self-service Data Dashboard or contact privacy@company.com. Deletion requests are processed within 30 days.",
+                "key_changes": "Added self-service options, specific timeline, and all GDPR rights"
+            }
+        }
+        
+        return rewrites.get(category, {
+            "before": clause['problematic_text'][:200],
+            "after": "Rewrite to be more specific, transparent, and user-friendly. Add opt-out mechanisms and GDPR rights.",
+            "key_changes": "Increase transparency and user control"
+        })
+    
+    def _describe_harm(self, category: str, score: float) -> str:
+        """Describe potential harm to users."""
+        harm_map = {
+            "Third-Party Sharing": "Your data may be sold or shared with advertisers, leading to targeted ads and potential data breaches from third parties.",
+            "Data Collection": "Excessive data collection enables detailed profiling and tracking of your behavior.",
+            "Tracking & Profiling": "Your online activity is monitored across websites, creating detailed behavioral profiles.",
+            "Data Retention": "Your data is kept indefinitely, increasing risk of breaches and unauthorized use.",
+            "User Rights & Control": "You cannot easily access, download, or delete your data, losing control over your information.",
+            "Consent Mechanisms": "You may unknowingly consent to data processing you don't understand.",
+            "Security Measures": "Inadequate security increases risk of data breaches and identity theft.",
+            "Children's Privacy": "Children's data may be collected without proper safeguards.",
+            "Cross-Border Transfers": "Your data may be transferred to countries with weaker privacy laws.",
+            "Transparency": "Unclear policies prevent you from understanding how your data is used."
+        }
+        
+        base_harm = harm_map.get(category, "Privacy protection concerns identified.")
+        
+        if score < 30:
+            return f"SEVERE: {base_harm} Significant user protection failure."
+        elif score < 50:
+            return f"HIGH: {base_harm} Major user risks present."
+        else:
+            return f"MODERATE: {base_harm} Some improvements needed."
+    
+    def _check_gdpr_violation(self, category: str, gdpr_articles: List[int]) -> str:
+        """Check if clause violates GDPR."""
+        critical_articles = {
+            5: "Violates principles of data processing (fairness, transparency)",
+            6: "Lacks lawful basis for processing",
+            7: "Non-compliant consent mechanisms",
+            13: "Fails to provide required information to data subjects",
+            15: "Doesn't implement right to access",
+            17: "Doesn't implement right to erasure",
+            20: "Doesn't implement right to data portability"
+        }
+        
+        violations = []
+        for article, violation in critical_articles.items():
+            if article not in gdpr_articles:
+                violations.append(f"Article {article}: {violation}")
+        
+        return violations[0] if violations else "GDPR compliance concerns present"
+    
+    def _estimate_improvement(self, clause: Dict) -> str:
+        """Estimate score improvement from fixing clause."""
+        severity = clause['severity']
+        
+        if severity == 'CRITICAL':
+            return "+15-25 points"
+        elif severity == 'HIGH':
+            return "+10-15 points"
+        else:
+            return "+5-10 points"
+    
+    def _generate_gdpr_actions(self, risky_clauses: List[Dict]) -> List[Dict]:
+        """Generate GDPR-specific improvement actions."""
+        gdpr_actions = []
+        
+        # Check which GDPR articles are missing
+        all_articles = set()
+        for clause in risky_clauses:
+            all_articles.update(clause.get('gdpr_violation', '').split(':')[0].replace('Article ', ''))
+        
+        priority_articles = [
+            (7, "Conditions for consent", "HIGH"),
+            (13, "Information to data subjects", "HIGH"),
+            (15, "Right to access", "CRITICAL"),
+            (17, "Right to erasure", "CRITICAL"),
+            (20, "Right to data portability", "HIGH")
+        ]
+        
+        for article, title, priority in priority_articles:
+            gdpr_actions.append({
+                "article": article,
+                "title": title,
+                "priority": priority,
+                "action": f"Implement GDPR Article {article} requirements",
+                "how_to": f"Add clear mechanism for {title.lower()} in privacy policy and user interface"
+            })
+        
+        return gdpr_actions[:5]  # Top 5 most important
+    
+    def _create_stakeholder_summary(self, score: float, risky_clauses: List[Dict]) -> str:
+        """Create executive summary for stakeholders."""
+        critical = len([c for c in risky_clauses if c['severity'] == 'CRITICAL'])
+        high = len([c for c in risky_clauses if c['severity'] == 'HIGH'])
+        
+        if score < 50:
+            assessment = "URGENT ACTION REQUIRED"
+            recommendation = "Immediate policy overhaul recommended to avoid regulatory penalties and user churn."
+        elif score < 70:
+            assessment = "SIGNIFICANT IMPROVEMENTS NEEDED"
+            recommendation = "Prioritize high-severity issues to improve compliance and user trust."
+        else:
+            assessment = "MINOR REFINEMENTS SUGGESTED"
+            recommendation = "Address remaining gaps to achieve best-in-class privacy standards."
+        
+        return f"""
+{assessment}
+
+Current Score: {score}/100
+Critical Issues: {critical}
+High-Priority Issues: {high}
+
+{recommendation}
+
+Estimated Time to Compliance: {self._estimate_timeline(critical, high)}
+Estimated Investment: {self._estimate_cost(critical, high)}
+        """.strip()
+    
+    def _estimate_timeline(self, critical: int, high: int) -> str:
+        """Estimate timeline for improvements."""
+        if critical > 3:
+            return "3-6 months (phased implementation)"
+        elif critical > 0 or high > 5:
+            return "1-3 months (priority fixes first)"
+        else:
+            return "2-4 weeks (minor improvements)"
+    
+    def _estimate_cost(self, critical: int, high: int) -> str:
+        """Estimate cost of improvements."""
+        if critical > 3:
+            return "High (legal review + system changes)"
+        elif critical > 0 or high > 5:
+            return "Medium (policy rewrites + minor system updates)"
+        else:
+            return "Low (mostly policy language updates)"
+    
+    def _create_improvement_roadmap(self, stakeholder_recs: Dict) -> Dict[str, Any]:
+        """Create phased improvement roadmap."""
+        critical_fixes = stakeholder_recs.get('critical_fixes', [])
+        
+        roadmap = {
+            "phase_1_immediate": {
+                "timeline": "0-30 days",
+                "focus": "Critical fixes to avoid immediate regulatory risk",
+                "actions": [
+                    fix['recommended_change']['key_changes']
+                    for fix in critical_fixes[:3]
+                    if fix.get('timeline', '').startswith('Immediate')
+                ]
+            },
+            "phase_2_short_term": {
+                "timeline": "1-3 months",
+                "focus": "High-priority improvements for GDPR compliance",
+                "actions": [
+                    fix['recommended_change']['key_changes']
+                    for fix in critical_fixes[3:6]
+                ]
+            },
+            "phase_3_optimization": {
+                "timeline": "3-6 months",
+                "focus": "Achieve best-in-class privacy standards",
+                "actions": [
+                    "Implement user privacy dashboard",
+                    "Add granular consent management",
+                    "Create privacy-by-design framework"
+                ]
+            }
+        }
+        
+        return roadmap
+
+
+# Test
+if __name__ == "__main__":
+    print("="*80)
+    print("ENHANCED RECOMMENDER TEST")
+    print("="*80 + "\n")
+    
+    recommender = PrivacyRecommendationEngine(llm_type="ollama")
+    
+    # Mock data
+    test_score = {
+        "overall_score": 45.5,
+        "category_scores": {
+            "Third-Party Sharing": {
+                "score": 25,
+                "severity": "CRITICAL",
+                "reasoning": "Excessive sharing without user control",
+                "evidence": "We share information with advertising partners",
+                "gdpr_articles": []
+            }
+        }
+    }
+    
+    test_explanation = {"company": "TestCo"}
+    
+    recs = recommender.generate_recommendations(test_score, test_explanation, "TestCo")
+    
+    print(f"Total Risky Clauses: {recs['total_risky_clauses']}")
+    print(f"User Recommendations: {len(recs['user_recommendations']['clause_by_clause_advice'])}")
+    print(f"Stakeholder Actions: {len(recs['stakeholder_recommendations']['critical_fixes'])}")
+    print("="*80)

@@ -1,0 +1,322 @@
+"""
+LLM-Based Contextual Privacy Policy Scorer
+Replaces regex-based risk_scorer.py with LLM-powered contextual evaluation.
+"""
+
+import json
+from typing import Dict, List, Any, Optional
+from dataclasses import dataclass
+from .llm_handler import LLMHandler
+
+
+@dataclass
+class LLMScore:
+    """Structured LLM scoring result."""
+    category: str
+    score: float  # 0-100
+    severity: str  # CRITICAL, HIGH, MEDIUM, LOW
+    reasoning: str
+    evidence: str  # Quote from policy
+    gdpr_articles: List[int]  # Relevant GDPR articles
+    recommendation: str
+
+
+class LLMPrivacyScorer:
+    """
+    LLM-powered privacy policy scorer using Llama 3.2.
+    Provides contextual, evidence-backed scoring.
+    """
+    
+    def __init__(self, llm_type: str = "ollama"):
+        """Initialize LLM scorer."""
+        print("Initializing LLM Privacy Scorer...")
+        self.llm = LLMHandler(llm_type=llm_type)
+        
+        # Privacy evaluation categories
+        self.categories = [
+            "Data Collection",
+            "Third-Party Sharing",
+            "Data Retention",
+            "User Rights & Control",
+            "Consent Mechanisms",
+            "Tracking & Profiling",
+            "Security Measures",
+            "Children's Privacy",
+            "Cross-Border Transfers",
+            "Transparency"
+        ]
+        
+        # Category weights (sum = 1.0)
+        self.weights = {
+            "Data Collection": 0.15,
+            "Third-Party Sharing": 0.18,
+            "Data Retention": 0.12,
+            "User Rights & Control": 0.15,
+            "Consent Mechanisms": 0.10,
+            "Tracking & Profiling": 0.08,
+            "Security Measures": 0.08,
+            "Children's Privacy": 0.05,
+            "Cross-Border Transfers": 0.04,
+            "Transparency": 0.05
+        }
+        
+        print(f"✅ LLM Scorer initialized with {len(self.categories)} categories\n")
+    
+    def score_policy_chunks(
+        self,
+        chunks: List[Dict[str, Any]],
+        gdpr_context: Optional[List[Dict]] = None
+    ) -> Dict[str, Any]:
+        """
+        Score privacy policy chunks using LLM.
+        
+        Args:
+            chunks: List of policy text chunks
+            gdpr_context: Optional GDPR articles for context
+        
+        Returns:
+            Comprehensive scoring results
+        """
+        print(f"📊 Scoring {len(chunks)} policy chunks with LLM...")
+        
+        # Combine chunks into context
+        policy_text = self._combine_chunks(chunks)
+        
+        # Score each category
+        category_scores = {}
+        all_evidences = []
+        
+        for category in self.categories:
+            print(f"   Evaluating: {category}...")
+            score_result = self._score_category(
+                policy_text, 
+                category,
+                gdpr_context
+            )
+            
+            if score_result:
+                category_scores[category] = score_result
+                all_evidences.append(score_result)
+        
+        # Calculate weighted overall score
+        overall_score = self._calculate_weighted_score(category_scores)
+        
+        # Determine grade
+        grade = self._get_grade(overall_score)
+        
+        print(f"   ✅ Overall Score: {overall_score}/100 (Grade: {grade})\n")
+        
+        return {
+            "overall_score": round(overall_score, 1),
+            "grade": grade,
+            "category_scores": {
+                cat: {
+                    "score": score.score,
+                    "severity": score.severity,
+                    "reasoning": score.reasoning,
+                    "evidence": score.evidence,
+                    "gdpr_articles": score.gdpr_articles
+                }
+                for cat, score in category_scores.items()
+            },
+            "detailed_evaluations": [self._score_to_dict(s) for s in all_evidences],
+            "total_categories_evaluated": len(category_scores)
+        }
+    
+    def _score_category(
+        self,
+        policy_text: str,
+        category: str,
+        gdpr_context: Optional[List[Dict]] = None
+    ) -> Optional[LLMScore]:
+        """Score a single category using LLM."""
+        
+        # Create scoring prompt
+        prompt = self._create_scoring_prompt(policy_text, category, gdpr_context)
+        
+        # Get LLM response
+        llm_result = self.llm.generate_response(prompt, max_tokens=800)
+        
+        if not llm_result['success']:
+            print(f"   ⚠️ Failed to score {category}")
+            return None
+        
+        # Parse LLM response
+        try:
+            data = llm_result['data']
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            
+            return LLMScore(
+                category=category,
+                score=min(100, max(0, float(data.get('score', 50)))),  # Normalize
+                severity=data.get('severity', 'MEDIUM'),
+                reasoning=data.get('reasoning', ''),
+                evidence=data.get('evidence', ''),
+                gdpr_articles=data.get('gdpr_articles', []),
+                recommendation=data.get('recommendation', '')
+            )
+        except Exception as e:
+            print(f"   ⚠️ Error parsing {category}: {e}")
+            return None
+    
+    def _create_scoring_prompt(
+        self,
+        policy_text: str,
+        category: str,
+        gdpr_context: Optional[List[Dict]]
+    ) -> str:
+        """Create LLM prompt for category scoring."""
+    
+        # Add GDPR context if available
+        gdpr_section = ""
+        if gdpr_context:
+            gdpr_section = "\n\nRELEVANT GDPR REQUIREMENTS:\n"
+            for article in gdpr_context[:3]:
+                gdpr_section += f"- Article {article['article_number']}: {article['article_title']}\n"
+        
+        prompt = f"""You are a privacy compliance expert evaluating a privacy policy.
+
+    CATEGORY TO EVALUATE: {category}
+
+    PRIVACY POLICY TEXT:
+    {policy_text[:3000]}
+    {gdpr_section}
+
+    YOUR TASK:
+    Analyze how well this policy addresses {category} from a user privacy perspective.
+    You must provide an objective score based ONLY on the policy content provided above.
+
+    SCORING CRITERIA (0-100):
+    Score 90-100 (Excellent) if:
+    - Strong user protections and rights
+    - Clear, transparent language
+    - User-centric approach
+    - Minimal privacy risks
+    - Exceeds regulatory requirements
+
+    Score 70-89 (Good) if:
+    - Adequate protections
+    - Mostly clear language
+    - Meets regulatory requirements
+    - Some minor concerns
+
+    Score 50-69 (Fair) if:
+    - Some protections but gaps exist
+    - Vague or unclear language
+    - Meets minimum requirements
+    - Notable privacy concerns
+
+    Score 30-49 (Poor) if:
+    - Weak protections
+    - User disadvantages
+    - Ambiguous terms
+    - Significant privacy risks
+
+    Score 0-29 (Critical) if:
+    - Severe privacy violations
+    - No meaningful protections
+    - Deceptive practices
+    - Critical user risks
+
+    CRITICAL INSTRUCTIONS:
+    1. You MUST analyze the actual policy text provided
+    2. Score must reflect the REAL privacy practices described
+    3. Lower scores for vague, broad, or user-unfriendly language
+    4. Higher scores for specific, clear, user-protective language
+    5. Base your score on EVIDENCE from the text, not assumptions
+
+    RESPOND WITH ONLY THIS JSON FORMAT:
+    {{
+    "score": 75,
+    "severity": "MEDIUM",
+    "reasoning": "Brief explanation in ONE LINE without line breaks",
+    "evidence": "Direct quote from policy in ONE LINE",
+    "gdpr_articles": [13, 15],
+    "recommendation": "What users should do in ONE LINE"
+    }}
+
+    CRITICAL RULES:
+    1. Score must be 0-100 (integer)
+    2. Severity: CRITICAL, HIGH, MEDIUM, or LOW
+    3. Evidence must be exact quote from policy
+    4. Reasoning must cite specific policy language
+    5. ALL TEXT FIELDS MUST BE SINGLE LINE - NO LINE BREAKS
+    6. Return ONLY valid JSON, no other text
+    7. Do NOT use newlines (\n) inside any string values
+
+    Respond now:"""
+
+        
+        return prompt
+    
+    
+    def _combine_chunks(self, chunks: List[Dict]) -> str:
+        """Combine policy chunks into single text."""
+        texts = []
+        for chunk in chunks[:10]:  # Limit to first 10 chunks
+            text = chunk.get('text', '')
+            if text:
+                texts.append(text)
+        return "\n\n".join(texts)
+    
+    def _calculate_weighted_score(self, category_scores: Dict) -> float:
+        """Calculate weighted overall score."""
+        total = 0.0
+        for category, score_obj in category_scores.items():
+            weight = self.weights.get(category, 0.05)
+            total += score_obj.score * weight
+        return min(100, max(0, total))  # Ensure 0-100
+    
+    def _get_grade(self, score: float) -> str:
+        """Convert score to letter grade."""
+        if score >= 90:
+            return "A (Excellent)"
+        elif score >= 80:
+            return "B (Good)"
+        elif score >= 70:
+            return "C (Fair)"
+        elif score >= 60:
+            return "D (Poor)"
+        else:
+            return "F (Failing)"
+    
+    def _score_to_dict(self, score: LLMScore) -> Dict:
+        """Convert LLMScore to dictionary."""
+        return {
+            "category": score.category,
+            "score": score.score,
+            "severity": score.severity,
+            "reasoning": score.reasoning,
+            "evidence": score.evidence,
+            "gdpr_articles": score.gdpr_articles,
+            "recommendation": score.recommendation
+        }
+
+
+# Quick test
+if __name__ == "__main__":
+    print("="*70)
+    print("LLM SCORER TEST")
+    print("="*70 + "\n")
+    
+    scorer = LLMPrivacyScorer(llm_type="ollama")
+    
+    # Test with sample policy text
+    test_chunks = [{
+        'text': """We collect your name, email, location data, and browsing history. 
+        This information is shared with advertising partners for personalized marketing.
+        We retain your data indefinitely. You can request deletion by contacting support."""
+    }]
+    
+    result = scorer.score_policy_chunks(test_chunks)
+    
+    print("\n" + "="*70)
+    print("RESULTS")
+    print("="*70)
+    print(f"Overall Score: {result['overall_score']}/100")
+    print(f"Grade: {result['grade']}")
+    print(f"\nCategory Scores:")
+    for cat, data in result['category_scores'].items():
+        print(f"  {cat}: {data['score']}/100 ({data['severity']})")
+    print("="*70)

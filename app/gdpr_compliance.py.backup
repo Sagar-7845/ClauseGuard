@@ -1,0 +1,333 @@
+import os
+from typing import List, Dict, Any, Optional
+from dotenv import load_dotenv
+from qdrant_client import QdrantClient
+from sentence_transformers import SentenceTransformer
+
+load_dotenv()
+
+QDRANT_HOST = os.getenv("QDRANT_HOST", "localhost")
+QDRANT_PORT = int(os.getenv("QDRANT_PORT", 6333))
+GDPR_COLLECTION = "gdpr_reference"
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "intfloat/e5-large-v2")
+
+class GDPRComplianceChecker:
+    """
+    Compare privacy policies against GDPR requirements.
+    """
+    
+    def __init__(self):
+        print("Initializing GDPR Compliance Checker...")
+        self.client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT)
+        self.model = SentenceTransformer(EMBEDDING_MODEL)
+        print(f"Connected to GDPR reference database")
+        print(f"Collection: {GDPR_COLLECTION}\n")
+    
+    def find_relevant_gdpr_articles(
+        self, 
+        policy_text: str, 
+        top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """
+        Find GDPR articles most relevant to a policy clause.
+        
+        Args:
+            policy_text: Text from privacy policy
+            top_k: Number of GDPR articles to retrieve
+        
+        Returns:
+            List of relevant GDPR articles with scores
+        """
+        # Generate query embedding
+        query_vector = self.model.encode(
+            policy_text,
+            convert_to_tensor=False,
+            normalize_embeddings=True
+        ).tolist()
+        
+        # Search GDPR collection
+        results = self.client.query_points(
+            collection_name=GDPR_COLLECTION,
+            query=query_vector,
+            limit=top_k
+        )
+        
+        # Format results
+        gdpr_articles = []
+        for point in results.points:
+            gdpr_articles.append({
+                'article_number': point.payload['article_number'],
+                'article_title': point.payload['article_title'],
+                'chapter_name': point.payload['chapter_name'],
+                'text': point.payload['text'],
+                'relevance_score': point.score,
+                'is_complete': point.payload.get('is_complete_article', False)
+            })
+        
+        return gdpr_articles
+    
+    def compare_policy_against_gdpr(
+        self,
+        policy_chunks: List[Dict[str, Any]],
+        company_name: str
+    ) -> Dict[str, Any]:
+        """
+        Compare entire privacy policy against GDPR.
+        
+        Args:
+            policy_chunks: List of policy text chunks
+            company_name: Name of the company
+        
+        Returns:
+            Comprehensive GDPR compliance analysis
+        """
+        print(f"Analyzing {company_name} policy against GDPR...")
+        print(f"Processing {len(policy_chunks)} policy chunks...\n")
+        
+        # Track which GDPR articles are covered
+        gdpr_coverage = {}
+        policy_gdpr_mapping = []
+        
+        for i, chunk in enumerate(policy_chunks):
+            # Find relevant GDPR articles for this chunk
+            relevant_articles = self.find_relevant_gdpr_articles(
+                chunk['text'],
+                top_k=3
+            )
+            
+            # Store mapping
+            policy_gdpr_mapping.append({
+                'policy_chunk_id': chunk.get('chunk_id', f"chunk_{i}"),
+                'policy_text': chunk['text'][:200] + '...',
+                'relevant_gdpr': [
+                    {
+                        'article': art['article_number'],
+                        'title': art['article_title'],
+                        'score': art['relevance_score']
+                    }
+                    for art in relevant_articles
+                ]
+            })
+            
+            # Track coverage
+            for art in relevant_articles:
+                article_num = art['article_number']
+                if article_num not in gdpr_coverage:
+                    gdpr_coverage[article_num] = {
+                        'article_number': article_num,
+                        'article_title': art['article_title'],
+                        'chapter': art['chapter_name'],
+                        'mentions': 0,
+                        'avg_relevance': 0,
+                        'max_relevance': 0
+                    }
+                
+                gdpr_coverage[article_num]['mentions'] += 1
+                gdpr_coverage[article_num]['max_relevance'] = max(
+                    gdpr_coverage[article_num]['max_relevance'],
+                    art['relevance_score']
+                )
+        
+        # Calculate average relevance
+        for article_data in gdpr_coverage.values():
+            article_data['avg_relevance'] = article_data['max_relevance']
+        
+        # Identify key GDPR compliance areas
+        compliance_areas = self._analyze_compliance_areas(gdpr_coverage)
+        
+        # Generate compliance report
+        report = {
+            'company': company_name,
+            'total_policy_chunks': len(policy_chunks),
+            'gdpr_articles_referenced': len(gdpr_coverage),
+            'gdpr_coverage': list(gdpr_coverage.values()),
+            'compliance_areas': compliance_areas,
+            'policy_gdpr_mapping': policy_gdpr_mapping[:10],  # Top 10 mappings
+            'compliance_score': self._calculate_gdpr_compliance_score(gdpr_coverage),
+            'missing_areas': self._identify_missing_gdpr_areas(gdpr_coverage)
+        }
+        
+        print(f"Analysis complete!")
+        print(f"  GDPR articles referenced: {len(gdpr_coverage)}")
+        print(f"  Compliance score: {report['compliance_score']}/100\n")
+        
+        return report
+    
+    def _analyze_compliance_areas(self, gdpr_coverage: Dict) -> Dict[str, Any]:
+        """Analyze coverage by GDPR chapter/area."""
+        areas = {}
+        
+        for article_data in gdpr_coverage.values():
+            chapter = article_data['chapter']
+            if chapter not in areas:
+                areas[chapter] = {
+                    'chapter_name': chapter,
+                    'articles_covered': 0,
+                    'total_mentions': 0,
+                    'avg_relevance': 0
+                }
+            
+            areas[chapter]['articles_covered'] += 1
+            areas[chapter]['total_mentions'] += article_data['mentions']
+            areas[chapter]['avg_relevance'] += article_data['avg_relevance']
+        
+        # Calculate averages
+        for area in areas.values():
+            area['avg_relevance'] /= area['articles_covered']
+        
+        return areas
+    
+    def _calculate_gdpr_compliance_score(self, gdpr_coverage: Dict) -> float:
+        """
+        Calculate GDPR compliance score based on coverage.
+        
+        Key GDPR articles that should be addressed:
+        - Articles 5-11: Principles
+        - Articles 12-23: Data subject rights
+        - Articles 24-34: Controller obligations
+        - Articles 44-49: International transfers
+        """
+        critical_articles = [5, 6, 7, 12, 13, 15, 17, 20, 21, 24, 25, 32, 33]
+        important_articles = [8, 9, 14, 16, 18, 22, 28, 30, 35, 44, 45, 46]
+        
+        score = 0
+        max_score = 100
+        
+        # Critical articles (60 points)
+        critical_covered = sum(1 for art in critical_articles if art in gdpr_coverage)
+        score += (critical_covered / len(critical_articles)) * 60
+        
+        # Important articles (30 points)
+        important_covered = sum(1 for art in important_articles if art in gdpr_coverage)
+        score += (important_covered / len(important_articles)) * 30
+        
+        # Overall coverage bonus (10 points)
+        total_covered = len(gdpr_coverage)
+        score += min(10, (total_covered / 30) * 10)
+        
+        return round(score, 1)
+    
+    def _identify_missing_gdpr_areas(self, gdpr_coverage: Dict) -> List[Dict]:
+        """Identify critical GDPR requirements not addressed."""
+        critical_requirements = {
+            5: "Principles relating to processing of personal data",
+            6: "Lawfulness of processing",
+            7: "Conditions for consent",
+            12: "Transparent information and communication",
+            13: "Information to be provided when data collected",
+            15: "Right of access by the data subject",
+            17: "Right to erasure (right to be forgotten)",
+            20: "Right to data portability",
+            21: "Right to object",
+            25: "Data protection by design and by default",
+            32: "Security of processing",
+            33: "Notification of a personal data breach"
+        }
+        
+        missing = []
+        for article_num, title in critical_requirements.items():
+            if article_num not in gdpr_coverage:
+                missing.append({
+                    'article_number': article_num,
+                    'article_title': title,
+                    'severity': 'HIGH',
+                    'recommendation': f'Policy should explicitly address GDPR Article {article_num}'
+                })
+        
+        return missing
+    
+    def quick_gdpr_check(self, policy_text: str, top_k: int = 5) -> Dict[str, Any]:
+        """
+        Quick GDPR compliance check for a single policy clause.
+        
+        Args:
+            policy_text: Policy text to check
+            top_k: Number of GDPR articles to return
+        
+        Returns:
+            Relevant GDPR articles and compliance notes
+        """
+        gdpr_articles = self.find_relevant_gdpr_articles(policy_text, top_k)
+        
+        return {
+            'policy_excerpt': policy_text[:300] + '...',
+            'relevant_gdpr_articles': [
+                {
+                    'article': art['article_number'],
+                    'title': art['article_title'],
+                    'chapter': art['chapter_name'],
+                    'relevance': art['relevance_score'],
+                    'summary': art['text'][:200] + '...'
+                }
+                for art in gdpr_articles
+            ],
+            'compliance_notes': self._generate_compliance_notes(gdpr_articles)
+        }
+    
+    def _generate_compliance_notes(self, gdpr_articles: List[Dict]) -> List[str]:
+        """Generate compliance notes based on relevant GDPR articles."""
+        notes = []
+        
+        article_nums = [art['article_number'] for art in gdpr_articles]
+        
+        # Key compliance areas
+        if 6 in article_nums or 7 in article_nums:
+            notes.append("Ensure lawful basis and valid consent for data processing")
+        
+        if 13 in article_nums or 14 in article_nums:
+            notes.append("Verify all required information is provided to data subjects")
+        
+        if 15 in article_nums or 17 in article_nums or 20 in article_nums:
+            notes.append("Confirm data subject rights (access, erasure, portability) are clearly stated")
+        
+        if 25 in article_nums:
+            notes.append("Consider data protection by design and by default principles")
+        
+        if 32 in article_nums:
+            notes.append("Ensure appropriate security measures are documented")
+        
+        if 44 in article_nums or 45 in article_nums or 46 in article_nums:
+            notes.append("Address international data transfer safeguards")
+        
+        if not notes:
+            notes.append("Review policy against general GDPR requirements")
+        
+        return notes
+
+
+# Test function
+def test_gdpr_compliance():
+    """Test GDPR compliance checker."""
+    print("="*70)
+    print("GDPR COMPLIANCE CHECKER TEST")
+    print("="*70 + "\n")
+    
+    checker = GDPRComplianceChecker()
+    
+    # Test 1: Quick check
+    print("TEST 1: Quick GDPR Check")
+    print("-"*70)
+    sample_text = """
+    We collect personal information including name, email address, 
+    and browsing data. This data is used to provide and improve our services.
+    You have the right to access and delete your data at any time.
+    """
+    
+    result = checker.quick_gdpr_check(sample_text, top_k=3)
+    print(f"Policy excerpt: {result['policy_excerpt'][:100]}...")
+    print(f"\nRelevant GDPR articles:")
+    for art in result['relevant_gdpr_articles']:
+        print(f"  Article {art['article']}: {art['title']}")
+        print(f"    Relevance: {art['relevance']:.4f}")
+    
+    print(f"\nCompliance notes:")
+    for note in result['compliance_notes']:
+        print(f"  - {note}")
+    
+    print("\n" + "="*70)
+    print("GDPR Compliance Checker ready!")
+    print("="*70)
+
+
+if __name__ == "__main__":
+    test_gdpr_compliance()

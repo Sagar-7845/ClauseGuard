@@ -1,0 +1,442 @@
+import json
+import requests
+import re
+from typing import Dict, Any, List
+
+class OllamaLLM:
+    """
+    Real LLM integration using Ollama.
+    Connects to local Ollama instance running Llama 3.2.
+    """
+    
+    def __init__(self, model_name: str = "llama3.2", base_url: str = "http://localhost:11434"):
+        self.model_name = model_name
+        self.base_url = base_url
+        self.api_url = f"{base_url}/api/generate"
+        
+        print(f"Initializing Ollama LLM: {model_name}")
+        
+        # Test connection
+        try:
+            response = requests.get(f"{base_url}/api/tags")
+            if response.status_code == 200:
+                models = [m['name'] for m in response.json().get('models', [])]
+                if model_name in models or any(model_name in m for m in models):
+                    print(f"✅ Connected to Ollama successfully")
+                    print(f"Available models: {', '.join(models)}\n")
+                else:
+                    print(f"⚠️ Warning: Model {model_name} not found in Ollama")
+                    print(f"Available models: {', '.join(models)}")
+                    print(f"Run: ollama pull {model_name}\n")
+        except Exception as e:
+            print(f"⚠️ Warning: Could not connect to Ollama: {e}")
+            print(f"Make sure Ollama is running and {model_name} is pulled\n")
+    
+    def generate(self, prompt: str, max_tokens: int = 1000, temperature: float = 0.1) -> str:
+        """
+        Generate response from Ollama.
+        
+        Args:
+            prompt: Input prompt
+            max_tokens: Maximum tokens to generate
+            temperature: Sampling temperature (0.0 = deterministic)
+        
+        Returns:
+            Generated text
+        """
+        payload = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+                "num_predict": max_tokens
+            }
+        }
+        
+        try:
+            response = requests.post(self.api_url, json=payload, timeout=300)
+            response.raise_for_status()
+            
+            result = response.json()
+            return result.get('response', '')
+        
+        except requests.exceptions.Timeout:
+            raise Exception("Ollama request timed out. Try a smaller model or increase timeout.")
+        except requests.exceptions.ConnectionError:
+            raise Exception("Cannot connect to Ollama. Make sure it's running (http://localhost:11434)")
+        except Exception as e:
+            raise Exception(f"Ollama generation failed: {str(e)}")
+
+
+class MockLLM:
+    """
+    Mock LLM for testing without a real model.
+    Returns realistic-looking JSON responses.
+    """
+    
+    def __init__(self):
+        print("Using Mock LLM (placeholder for testing)")
+        print("Replace with real LLM integration in production\n")
+    
+    def generate(self, prompt: str, max_tokens: int = 1000) -> str:
+        """Generate mock response based on prompt type."""
+        
+        # Detect prompt type
+        if "USER QUESTION:" in prompt:
+            return self._mock_qa_response(prompt)
+        elif "ANALYSIS INSTRUCTIONS:" in prompt:
+            return self._mock_risk_analysis(prompt)
+        elif "QUESTION TO COMPARE:" in prompt:
+            return self._mock_comparison(prompt)
+        else:
+            return self._mock_generic_response()
+    
+    def _mock_qa_response(self, prompt: str) -> str:
+        """Mock Q&A response."""
+        response = {
+            "answer": "Based on the privacy policies provided, companies collect various types of personal data including search queries, browsing history, location information, and device identifiers. Google collects search and YouTube activity, while Meta focuses on social interactions and ad engagement data. Both companies use this data for service improvement and targeted advertising.",
+            "sources": [
+                {
+                    "company": "Google",
+                    "relevant_point": "Collects search queries, YouTube watch history, and location data"
+                },
+                {
+                    "company": "Meta",
+                    "relevant_point": "Collects social interaction data and shares with advertising partners"
+                }
+            ],
+            "risks_identified": [
+                {
+                    "risk": "Extensive data collection may lead to detailed user profiling",
+                    "severity": "MEDIUM",
+                    "affected_companies": ["Google", "Meta"]
+                },
+                {
+                    "risk": "Third-party sharing with advertising partners",
+                    "severity": "HIGH",
+                    "affected_companies": ["Meta"]
+                }
+            ],
+            "user_actions": [
+                "Review and adjust privacy settings in each platform",
+                "Limit location sharing permissions",
+                "Consider opting out of personalized advertising where possible"
+            ]
+        }
+        return json.dumps(response, indent=2)
+    
+    def _mock_risk_analysis(self, prompt: str) -> str:
+        """Mock risk analysis response."""
+        risks = [
+            {
+                "category": "DATA_COLLECTION",
+                "severity": "MEDIUM",
+                "description": "Broad collection of user activity data",
+                "evidence": "We collect information about your activity including search queries and videos you watch",
+                "company": "Google",
+                "recommendation": "Review what data is collected and disable activity tracking if not needed"
+            },
+            {
+                "category": "THIRD_PARTY_SHARING",
+                "severity": "HIGH",
+                "description": "Data shared with advertising partners without explicit consent per share",
+                "evidence": "We share information with third-party partners who help us provide and improve our Products",
+                "company": "Meta",
+                "recommendation": "Opt out of data sharing for advertising purposes in settings"
+            },
+            {
+                "category": "TRACKING",
+                "severity": "MEDIUM",
+                "description": "Extensive tracking across services and websites",
+                "evidence": "Location information and purchase activity tracked",
+                "company": "Google",
+                "recommendation": "Use privacy-focused browsers and disable cross-site tracking"
+            }
+        ]
+        return json.dumps(risks, indent=2)
+    
+    def _mock_comparison(self, prompt: str) -> str:
+        """Mock comparison response."""
+        response = {
+            "comparison_aspect": "Third-party data sharing practices",
+            "companies": [
+                {
+                    "name": "Google",
+                    "practice": "Shares data with service providers and partners for analytics",
+                    "rating": "FAIR",
+                    "details": "Provides some transparency about partners but broad definitions"
+                },
+                {
+                    "name": "Meta",
+                    "practice": "Extensive sharing with advertising partners and third-party apps",
+                    "rating": "POOR",
+                    "details": "Very broad sharing permissions with limited user control"
+                }
+            ],
+            "best_practice": "Google provides slightly more transparency about data sharing purposes",
+            "worst_practice": "Meta's extensive advertising network leads to widespread data sharing",
+            "recommendation": "Users should minimize third-party app connections and review ad preferences regularly"
+        }
+        return json.dumps(response, indent=2)
+    
+    def _mock_generic_response(self) -> str:
+        """Generic mock response."""
+        return json.dumps({
+            "response": "Mock LLM response",
+            "status": "success"
+        })
+
+
+class LLMHandler:
+    """
+    Wrapper for LLM integration. Supports multiple backends.
+    """
+    
+    def __init__(self, llm_type: str = "mock"):
+        """
+        Initialize LLM handler.
+        
+        Args:
+            llm_type: "mock", "ollama"
+        """
+        self.llm_type = llm_type
+        
+        if llm_type == "ollama":
+            self.llm = OllamaLLM(model_name="llama3.2")
+        elif llm_type == "mock":
+            self.llm = MockLLM()
+        else:
+            print(f"Unknown LLM type '{llm_type}', using Mock")
+            self.llm = MockLLM()
+    
+    def generate_response(self, prompt: str, max_tokens: int = 1000) -> Dict[str, Any]:
+        """
+        Generate response from LLM and parse JSON.
+        NOW WITH ROBUST ERROR HANDLING.
+        
+        Returns:
+            Parsed JSON response as dictionary
+        """
+        try:
+            raw_response = self.llm.generate(prompt, max_tokens)
+            
+            # Try to extract and clean JSON from response
+            json_str = self._extract_json(raw_response)
+            
+            # Try to parse JSON
+            parsed_response = json.loads(json_str)
+            return {
+                "success": True,
+                "data": parsed_response,
+                "raw": raw_response
+            }
+        except json.JSONDecodeError as e:
+            # JSON parsing failed - try to recover
+            print(f"⚠️ JSON parsing failed: {e}")
+            print(f"Raw response preview: {raw_response[:200]}...")
+            
+            # Try alternative parsing methods
+            recovered_data = self._attempt_recovery(raw_response, prompt)
+            
+            if recovered_data:
+                return {
+                    "success": True,
+                    "data": recovered_data,
+                    "raw": raw_response,
+                    "warning": "Recovered from malformed JSON"
+                }
+            else:
+                return {
+                    "success": False,
+                    "error": f"Failed to parse JSON: {str(e)}",
+                    "raw": raw_response
+                }
+        except Exception as e:
+            return {
+                "success": False,
+                "error": str(e),
+                "raw": None
+            }
+    
+    def _extract_json(self, text: str) -> str:
+        """
+    Extract JSON from text with robust cleaning.
+    """
+        import json as json_lib
+        
+        # Remove markdown
+        text = re.sub(r'```json\s*', '', text)
+        text = re.sub(r'```\s*', '', text)
+        
+        # Find JSON object boundaries
+        start = text.find('{')
+        if start == -1:
+            return text
+        
+        # Count braces to find matching closing brace
+        brace_count = 0
+        for i, char in enumerate(text[start:], start):
+            if char == '{':
+                brace_count += 1
+            elif char == '}':
+                brace_count -= 1
+                if brace_count == 0:
+                    json_text = text[start:i+1]
+                    
+                    # Try to parse as-is first
+                    try:
+                        json_lib.loads(json_text)
+                        return json_text
+                    except:
+                        # Clean and try again
+                        json_text = self._clean_json_aggressive(json_text)
+                        return json_text
+        
+        return text
+    
+    
+    def _clean_json_string(self, json_str: str) -> str:
+        """Clean up common JSON formatting issues."""
+        # Remove markdown code blocks
+        json_str = re.sub(r'```json\s*', '', json_str)
+        json_str = re.sub(r'```\s*', '', json_str)
+        
+        # Remove trailing commas before closing braces/brackets
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+        
+        # Fix newlines inside strings (ADDED)
+        json_str = json_str.replace('\n', '\\n')
+        
+        # Remove any text after the final closing brace
+        last_brace = json_str.rfind('}')
+        last_bracket = json_str.rfind(']')
+        last_pos = max(last_brace, last_bracket)
+        if last_pos > 0:
+            json_str = json_str[:last_pos + 1]
+        
+        return json_str
+    
+    def _attempt_recovery(self, raw_response: str, prompt: str) -> Any:
+        """
+        Attempt to recover data from malformed JSON response.
+        Returns structured data or None.
+        """
+        # Determine expected response type from prompt
+        if "ANALYSIS INSTRUCTIONS:" in prompt:
+            # Risk analysis - expect array
+            return self._recover_risk_array(raw_response)
+        elif "USER QUESTION:" in prompt:
+            # Q&A - expect object with answer/sources
+            return self._recover_qa_response(raw_response)
+        elif "QUESTION TO COMPARE:" in prompt:
+            # Comparison - expect object
+            return self._recover_comparison(raw_response)
+        
+        return None
+    
+    def _recover_risk_array(self, text: str) -> List[Dict]:
+        """Try to recover risk analysis array from malformed JSON."""
+        # Look for individual risk objects
+        risk_pattern = r'\{[^{}]*"category"[^{}]*"severity"[^{}]*"description"[^{}]*\}'
+        matches = re.findall(risk_pattern, text, re.DOTALL)
+        
+        risks = []
+        for match in matches:
+            try:
+                # Try to parse individual risk
+                risk = json.loads(match)
+                risks.append(risk)
+            except:
+                continue
+        
+        if risks:
+            print(f"✅ Recovered {len(risks)} risks from malformed response")
+            return risks
+        
+        # Fallback: return empty array
+        print("⚠️ Could not recover risks, returning empty array")
+        return []
+    
+    def _recover_qa_response(self, text: str) -> Dict:
+        """Try to recover Q&A response from malformed JSON."""
+        # Extract answer text
+        answer_match = re.search(r'"answer"\s*:\s*"([^"]*(?:"[^"]*)*)"', text, re.DOTALL)
+        answer = answer_match.group(1) if answer_match else "Unable to parse answer from response."
+        
+        return {
+            "answer": answer,
+            "sources": [],
+            "risks_identified": [],
+            "user_actions": [],
+            "warning": "Recovered from malformed JSON - some data may be missing"
+        }
+    
+    def _recover_comparison(self, text: str) -> Dict:
+        """Try to recover comparison response from malformed JSON."""
+        return {
+            "comparison_aspect": "Unable to parse comparison",
+            "companies": [],
+            "best_practice": "",
+            "worst_practice": "",
+            "recommendation": "Review policies manually due to parsing error",
+            "warning": "Recovered from malformed JSON"
+        }
+
+
+# Test LLM handler
+def test_llm_handler():
+    """Test LLM handler with both mock and Ollama."""
+    from .prompts import create_privacy_qa_prompt
+    
+    print("="*70)
+    print("LLM HANDLER TESTS")
+    print("="*70 + "\n")
+    
+    # Test 1: Mock LLM
+    print("TEST 1: Mock LLM")
+    print("-"*70)
+    handler_mock = LLMHandler(llm_type="mock")
+    
+    test_context = """[CHUNK 1] (Source: Google - Data Collection)
+We collect search queries, location data, and device information.
+"""
+    
+    prompt = create_privacy_qa_prompt("What data is collected?", test_context)
+    result = handler_mock.generate_response(prompt)
+    
+    if result["success"]:
+        print("✅ Mock LLM response generated successfully")
+        print(f"Answer length: {len(result['data'].get('answer', ''))}")
+    else:
+        print(f"❌ Error: {result['error']}")
+    
+    # Test 2: Ollama LLM
+    print("\n" + "="*70)
+    print("TEST 2: Ollama LLM (Real Llama 3.2)")
+    print("-"*70)
+    
+    try:
+        handler_ollama = LLMHandler(llm_type="ollama")
+        
+        # Simple test prompt
+        simple_prompt = "Return only this JSON: {\"test\": \"success\", \"status\": \"working\"}"
+        result = handler_ollama.generate_response(simple_prompt, max_tokens=100)
+        
+        if result["success"]:
+            print("✅ Ollama LLM connected and working!")
+            print(f"Response: {result['data']}")
+            if result.get('warning'):
+                print(f"⚠️ Warning: {result['warning']}")
+        else:
+            print(f"❌ Error: {result['error']}")
+    except Exception as e:
+        print(f"❌ Ollama test failed: {e}")
+        print("Make sure Ollama is running and llama3.2 is pulled")
+    
+    print("\n" + "="*70)
+    print("LLM handler tests complete")
+    print("="*70)
+
+if __name__ == "__main__":
+    test_llm_handler()

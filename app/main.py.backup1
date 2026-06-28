@@ -1,0 +1,1474 @@
+from pydantic import BaseModel, Field
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from typing import Optional, List, Dict
+import os
+import uuid
+import shutil
+from pathlib import Path
+import json
+import time
+from datetime import datetime
+
+# Import cache
+from .cache import response_cache
+
+# Import main components
+from .complete_analysis import CompletePrivacyAnalyzer
+from .explainer import PrivacyScoreExplainer
+from .recommender import PrivacyRecommendationEngine
+from .policy_comparator import PolicyVersionComparator
+from .policy_generator import PrivacyPolicyGenerator
+from .pdf_generator import PrivacyReportGenerator
+
+# Import logging utilities
+from .logger import (
+    api_logger, 
+    query_logger_instance, 
+    performance_monitor,
+    error_logger
+)
+import time
+
+# Initialize FastAPI app
+app = FastAPI(
+    title="Privacy Policy Analyzer API",
+    description="AI-powered privacy policy analysis with RAG, risk scoring, and compliance checking",
+    version="1.0.0"
+)
+
+# CORS middleware (allow React frontend)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, specify exact origins
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Initialize analyzer (singleton)
+analyzer = None
+
+# Directories
+UPLOAD_DIR = Path("data/uploads")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+# Pydantic models for request/response validation
+class QuestionRequest(BaseModel):
+    question: str = Field(..., description="User's question about privacy policies")
+    company_filter: Optional[str] = Field(None, description="Optional company name to filter")
+    top_k: int = Field(10, ge=1, le=50, description="Number of chunks to retrieve")
+    include_gdpr: bool = Field(True, description="Include GDPR compliance analysis")
+
+class ComparisonRequest(BaseModel):
+    question: str = Field(..., description="Aspect to compare")
+    companies: List[str] = Field(..., description="List of company names to compare")
+    top_k: int = Field(5, ge=1, le=20, description="Chunks per company")
+
+class AnalysisRequest(BaseModel):
+    company_filter: Optional[str] = Field(None, description="Company to analyze")
+    top_k: int = Field(30, ge=5, le=100, description="Number of chunks to analyze")
+    
+class GDPRCheckRequest(BaseModel):
+    policy_text: str = Field(..., description="Privacy policy text to check against GDPR")
+    top_k: int = Field(5, ge=1, le=20, description="Number of GDPR articles to return")
+    
+class SimpleExplainRequest(BaseModel):
+    company: str = Field(..., description="Company name to explain")
+    top_k: int = Field(20, ge=5, le=50, description="Chunks to analyze")
+
+class SimpleRecommendRequest(BaseModel):
+    company: str = Field(..., description="Company name for recommendations")
+    top_k: int = Field(20, ge=5, le=50, description="Chunks to analyze")
+
+class CompareVersionsRequest(BaseModel):
+    before_company: str = Field(..., description="Company name for before version")
+    after_company: str = Field(..., description="Company name for after version")
+    version_labels: Optional[List[str]] = Field(None, description="[before_label, after_label]")
+    top_k: int = Field(20, ge=5, le=50, description="Chunks to analyze per version")
+
+class GeneratePolicyRequest(BaseModel):
+    original_policy_text: str = Field(..., description="Original policy text")
+    recommendations: Dict = Field(..., description="Recommendations from /recommend")
+    focus_categories: Optional[List[str]] = Field(None, description="Categories to focus on")
+
+
+
+#Startup event
+policy_generator = None
+explainer = None
+recommender = None
+comparator = None
+pdf_generator = None
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize all analyzers on startup."""
+    global analyzer, explainer, recommender, comparator, policy_generator, pdf_generator
+    print("Starting Privacy Policy Analyzer API V2...")
+    analyzer = CompletePrivacyAnalyzer(llm_type="ollama")
+    explainer = PrivacyScoreExplainer(llm_type="ollama")
+    recommender = PrivacyRecommendationEngine(llm_type="ollama")
+    comparator = PolicyVersionComparator(llm_type="ollama")
+    policy_generator = PrivacyPolicyGenerator(llm_type="ollama")
+    pdf_generator = PrivacyReportGenerator()  # NEW
+    print("API V2 ready with PDF Generator!\n")
+
+    
+# Health check endpoint
+@app.get("/")
+async def root():
+    """Root endpoint - API info."""
+    return {
+        "service": "Privacy Policy Analyzer API V2",
+        "version": "2.0.0 (LLM-Powered)",
+        "status": "running",
+        "scoring_method": "LLM Contextual Evaluation (Llama 3.2)",
+        "endpoints": {
+            "health": "/health",
+            "companies": "/companies",
+            "ask": "/ask",
+            "analyze_v1": "/analyze (regex-based - deprecated)",
+            "analyze_v2": "/analyze-v2 (NEW - LLM-powered)",
+            "explain": "/explain (NEW - detailed explanations)",
+            "recommend": "/recommend (NEW - actionable recommendations)",
+            "compare_versions": "/compare-versions (NEW - before/after comparison)",
+            "compare": "/compare",
+            "gdpr_check": "/gdpr-check",
+            "upload": "/upload",
+            "stats": "/stats",
+            "scoring_methods": "/scoring-methods (NEW - methodology explanation)",
+            "generate_pdf_report": "/generate-pdf-report (NEW - PDF reports)",
+            "download_sample_report": "/download-sample-report (NEW - sample PDF)"
+        },
+        "new_features": [
+            "LLM-based contextual scoring (replaces regex)",
+            "Evidence-backed explanations",
+            "Actionable recommendations with roadmap",
+            "Policy version comparison",
+            "PDF report generation"
+        ]
+    }
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint."""
+    return {
+        "status": "healthy",
+        "analyzer_ready": analyzer is not None,
+        "qdrant_connected": True  # Could add actual Qdrant ping here
+    }
+
+# Get available companies
+@app.get("/companies")
+async def get_companies():
+    """
+    Get list of all companies in the database.
+    
+    Returns:
+        List of company names
+    """
+    try:
+        companies = analyzer.rag.get_available_companies()
+        return {
+            "success": True,
+            "count": len(companies),
+            "companies": companies
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# Ask question endpoint
+@app.post("/ask")
+async def ask_question(request: QuestionRequest):
+    """
+    Ask a question about privacy policies.
+    NOW INCLUDES OPTIONAL GDPR COMPLIANCE CONTEXT.
+    """
+    start_time = time.time()
+    
+    try:
+        api_logger.info(f"Received question: {request.question[:100]}")
+        
+        # Check cache first
+        cache_key = f"{request.question}|{request.company_filter}|{request.top_k}|{request.include_gdpr}"
+        
+        # Simple cache check 
+        cached = response_cache.get(
+            request.question, 
+            request.company_filter, 
+            request.top_k
+        )
+        
+        if cached:
+            api_logger.info(f"Returning cached response")
+            cached['cache_hit'] = True
+            return JSONResponse(content=cached)
+        
+        # Not in cache, generate new response
+        result = analyzer.analyze_question_with_risks(
+            question=request.question,
+            top_k=request.top_k,
+            company_filter=request.company_filter,
+            include_gdpr=request.include_gdpr  # NEW: Pass GDPR flag
+        )
+        
+        response_time = time.time() - start_time
+        
+        # Log query
+        query_logger_instance.log_query(
+            query=request.question,
+            response=result,
+            response_time=response_time,
+            endpoint="/ask",
+            company_filter=request.company_filter
+        )
+        
+        if not result['success']:
+            raise HTTPException(status_code=404, detail=result.get('error', 'Analysis failed'))
+        
+        # Cache the response
+        result['cache_hit'] = False
+        response_cache.set(
+            request.question,
+            request.company_filter,
+            request.top_k,
+            result
+        )
+        
+        api_logger.info(f"Question answered in {response_time:.2f}s")
+        return JSONResponse(content=result)
+    
+    except Exception as e:
+        error_logger.error(f"Error in /ask endpoint: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+    
+    
+@app.post("/generate-improved-policy")
+async def generate_improved_policy(request: GeneratePolicyRequest):
+    """
+    Generate improved privacy policy text based on recommendations.
+    
+    This is the KEY missing piece for your workflow!
+    
+    Takes:
+    - Original policy text
+    - Recommendations from /recommend endpoint
+    - Optional focus categories
+    
+    Returns:
+    - Improved policy text (by section)
+    - List of changes made
+    - Summary of improvements
+    
+    Use Case:
+    1. User gets low score → /analyze-v2
+    2. Gets explanation → /explain
+    3. Gets recommendations → /recommend
+    4. **THIS ENDPOINT** → Generate improved policy
+    5. Compare before/after → /compare-versions
+    """
+    try:
+        api_logger.info("Generating improved policy")
+        
+        result = policy_generator.generate_improved_policy(
+            original_policy=request.original_policy_text,
+            recommendations=request.recommendations,
+            focus_categories=request.focus_categories
+        )
+        
+        if not result['success']:
+            raise HTTPException(
+                status_code=500,
+                detail=result.get('error', 'Policy generation failed')
+            )
+        
+        return JSONResponse(content={
+            "success": True,
+            "improved_policy": result['improved_policy'],
+            "changes_made": result['changes_made'],
+            "summary": result['summary'],
+            "recommendations_applied": result['recommendations_applied'],
+            "sections_improved": result['sections_improved']
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        error_logger.error(f"Error in /generate-improved-policy: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# Comprehensive analysis endpoint
+@app.post("/analyze-v2")
+async def analyze_policy_v2(request: AnalysisRequest):
+    """
+    Enhanced analysis with LLM-based contextual scoring.
+    
+    Returns comprehensive report with:
+    - LLM contextual scores (not regex)
+    - Detailed explanations with evidence
+    - Actionable recommendations
+    - GDPR compliance analysis
+    - Implementation roadmap
+    """
+    try:
+        start_time = time.time()
+        
+        api_logger.info(f"Running V2 analysis for {request.company_filter or 'all companies'}")
+        
+        result = analyzer.comprehensive_policy_analysis(
+            company_filter=request.company_filter,
+            top_k=request.top_k
+        )
+        
+        response_time = time.time() - start_time
+        
+        # Log performance
+        query_logger_instance.log_query(
+            query=f"comprehensive_analysis_{request.company_filter}",
+            response=result,
+            response_time=response_time,
+            endpoint="/analyze-v2",
+            company_filter=request.company_filter
+        )
+        
+        if not result['success']:
+            raise HTTPException(status_code=404, detail=result.get('error', 'Analysis failed'))
+        
+        # CRITICAL FIX: Add score_result to response for downstream endpoints
+        # The explain and recommend endpoints expect this structure
+        if 'compliance' in result and 'score_result' not in result:
+            result['score_result'] = {
+                'overall_score': result['compliance'].get('llm_score', 0),
+                'grade': result['compliance'].get('grade', 'N/A'),
+                'category_scores': result['compliance'].get('category_scores', {}),
+                'total_categories_evaluated': len(result['compliance'].get('category_scores', {}))
+            }
+        
+        api_logger.info(f"V2 analysis completed in {response_time:.2f}s")
+        return JSONResponse(content=result)
+    
+    except Exception as e:
+        error_logger.error(f"Error in /analyze-v2: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/explain")
+async def explain_score(request: SimpleExplainRequest):
+    """
+    Generate detailed explanation for privacy scores.
+    
+    NOW SEAMLESS - Just provide company name!
+    
+    Simple Usage:
+    {
+      "company": "Microsoft",
+      "top_k": 20
+    }
+    
+    The endpoint will:
+    1. Automatically analyze the company (if not cached)
+    2. Extract scores
+    3. Generate LLM-powered explanations
+    """
+    try:
+        api_logger.info(f"Generating explanation for {request.company}")
+        
+        # STEP 1: Auto-fetch analysis results
+        print(f"[INFO] Fetching analysis for {request.company}...")
+        analysis = analyzer.comprehensive_policy_analysis(
+            company_filter=request.company,
+            top_k=request.top_k
+        )
+        
+        if not analysis['success']:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Could not analyze {request.company}: {analysis.get('error')}"
+            )
+        
+        # STEP 2: Extract score_result
+        score_result = analysis.get('score_result', {})
+        
+        if not score_result or score_result.get('overall_score', 0) == 0:
+            # Fallback to compliance
+            compliance = analysis.get('compliance', {})
+            score_result = {
+                'overall_score': compliance.get('llm_score', 0),
+                'grade': compliance.get('grade', 'N/A'),
+                'category_scores': compliance.get('category_scores', {}),
+                'total_categories_evaluated': len(compliance.get('category_scores', {}))
+            }
+        
+        print(f"[DEBUG] Extracted score: {score_result.get('overall_score', 0)}/100")
+        
+        # STEP 3: Generate explanation with FIXED LLM handling
+        explanation = explainer.explain_score(
+            score_result,
+            request.company,
+            retrieve_evidence=True
+        )
+        
+        # STEP 4: Get low-score analysis
+        low_scores = explainer.explain_low_scores(
+            score_result,
+            threshold=60.0
+        )
+        
+        # STEP 5: Compare with best practices
+        best_practices = explainer.compare_with_best_practices(
+            score_result
+        )
+        
+        return JSONResponse(content={
+            "success": True,
+            "company": request.company,
+            "overall_score": score_result['overall_score'],
+            "grade": score_result['grade'],
+            "explanation": explanation,
+            "low_score_analysis": low_scores,
+            "best_practices_comparison": best_practices
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        error_logger.error(f"Error in /explain: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/recommend")
+async def get_recommendations(request: SimpleRecommendRequest):
+    """
+    Generate prioritized, actionable recommendations.
+    
+    NOW SEAMLESS - Just provide company name!
+    
+    Simple Usage:
+    {
+      "company": "Microsoft",
+      "top_k": 20
+    }
+    
+    The endpoint will:
+    1. Automatically analyze the company (if not cached)
+    2. Extract scores
+    3. Generate explanation (if needed)
+    4. Generate LLM-powered recommendations
+    """
+    try:
+        api_logger.info(f"Generating recommendations for {request.company}")
+        
+        # STEP 1: Auto-fetch analysis results
+        print(f"[INFO] Fetching analysis for {request.company}...")
+        analysis = analyzer.comprehensive_policy_analysis(
+            company_filter=request.company,
+            top_k=request.top_k
+        )
+        
+        if not analysis['success']:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Could not analyze {request.company}: {analysis.get('error')}"
+            )
+        
+        # STEP 2: Extract score_result
+        score_result = analysis.get('score_result', {})
+        
+        if not score_result or score_result.get('overall_score', 0) == 0:
+            compliance = analysis.get('compliance', {})
+            score_result = {
+                'overall_score': compliance.get('llm_score', 0),
+                'grade': compliance.get('grade', 'N/A'),
+                'category_scores': compliance.get('category_scores', {}),
+                'total_categories_evaluated': len(compliance.get('category_scores', {}))
+            }
+        
+        print(f"[DEBUG] Extracted score: {score_result.get('overall_score', 0)}/100")
+        
+        # STEP 3: Generate explanation (needed for recommendations)
+        print(f"[INFO] Generating explanation...")
+        explanation_result = explainer.explain_score(
+            score_result,
+            request.company,
+            retrieve_evidence=False
+        )
+        
+        # STEP 4: Generate recommendations with FIXED LLM handling
+        print(f"[INFO] Generating recommendations...")
+        recommendations = recommender.generate_recommendations(
+            score_result,
+            explanation_result,
+            request.company
+        )
+        
+        return JSONResponse(content={
+            "success": True,
+            "company": request.company,
+            "overall_score": score_result['overall_score'],
+            "grade": score_result['grade'],
+            "recommendations": recommendations
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        error_logger.error(f"Error in /recommend: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+    
+
+# HELPER ENDPOINT: Get score_result directly for a company
+@app.get("/get-score-result/{company}")
+async def get_score_result_for_company(company: str, top_k: int = 20):
+    """
+    HELPER ENDPOINT: Get properly formatted score_result for /explain and /recommend
+    
+    This endpoint makes it easy to get the score_result in the correct format.
+    
+    Usage:
+    1. GET /get-score-result/Microsoft
+    2. Copy the entire response
+    3. Use it as score_result in /explain or /recommend
+    """
+    try:
+        # Run analysis
+        analysis = analyzer.comprehensive_policy_analysis(
+            company_filter=company,
+            top_k=top_k
+        )
+        
+        if not analysis['success']:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Could not analyze {company}: {analysis.get('error')}"
+            )
+        
+        # Extract and return score_result
+        score_result = analysis.get('score_result', {})
+        
+        if not score_result or score_result.get('overall_score', 0) == 0:
+            # Fallback to compliance if score_result missing
+            compliance = analysis.get('compliance', {})
+            score_result = {
+                'overall_score': compliance.get('llm_score', 0),
+                'grade': compliance.get('grade', 'N/A'),
+                'category_scores': compliance.get('category_scores', {}),
+                'total_categories_evaluated': len(compliance.get('category_scores', {}))
+            }
+        
+        return JSONResponse(content={
+            "success": True,
+            "company": company,
+            "score_result": score_result,
+            "usage": {
+                "explain": f"POST /explain with body: {{\"score_result\": <this_response>, \"company\": \"{company}\"}}",
+                "recommend": f"POST /recommend with body: {{\"score_result\": <this_response>, \"company\": \"{company}\"}}"
+            }
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/compare-versions")
+async def compare_policy_versions(request: CompareVersionsRequest):
+    """
+    Compare two policy versions (before vs after).
+    
+    Analyzes improvements between versions:
+    - Overall score change
+    - Category-by-category comparison
+    - Grade improvement
+    - Remaining issues
+    - Improvement recommendations
+    
+    Useful for:
+    - Tracking policy updates
+    - Verifying recommendation implementation
+    - Demonstrating compliance improvements
+    """
+    try:
+        api_logger.info(f"Comparing versions: {request.before_company} vs {request.after_company}")
+        
+        # Retrieve chunks for both versions
+        before_chunks = analyzer.rag.retriever.retrieve(
+            "privacy policy",
+            top_k=request.top_k,
+            company_filter=request.before_company
+        )
+        
+        after_chunks = analyzer.rag.retriever.retrieve(
+            "privacy policy",
+            top_k=request.top_k,
+            company_filter=request.after_company
+        )
+        
+        if not before_chunks or not after_chunks:
+            raise HTTPException(
+                status_code=404,
+                detail="One or both policy versions not found"
+            )
+        
+        # Compare versions
+        version_labels = tuple(request.version_labels) if request.version_labels else None
+        
+        comparison = comparator.compare_versions(
+            before_chunks,
+            after_chunks,
+            request.after_company,
+            version_labels=version_labels
+        )
+        
+        # Generate improvement report
+        report_text = comparator.generate_improvement_report(comparison)
+        
+        return JSONResponse(content={
+            "success": True,
+            "comparison": comparison,
+            "report": report_text
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        error_logger.error(f"Error in /compare-versions: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/scoring-methods")
+async def get_scoring_methods():
+    """
+    Explain the scoring methodology used by the system.
+    
+    Returns information about:
+    - LLM-based contextual scoring vs regex patterns
+    - Category weights
+    - GDPR compliance calculation
+    - Combined scoring formula
+    """
+    return JSONResponse(content={
+        "success": True,
+        "methodology": {
+            "primary_method": "LLM Contextual Evaluation",
+            "llm_model": "Llama 3.2 (via Ollama)",
+            "scoring_range": "0-100 per category",
+            "categories": [
+                "Data Collection",
+                "Third-Party Sharing",
+                "Data Retention",
+                "User Rights & Control",
+                "Consent Mechanisms",
+                "Tracking & Profiling",
+                "Security Measures",
+                "Children's Privacy",
+                "Cross-Border Transfers",
+                "Transparency"
+            ],
+            "category_weights": {
+                "Data Collection": "15%",
+                "Third-Party Sharing": "18%",
+                "Data Retention": "12%",
+                "User Rights & Control": "15%",
+                "Consent Mechanisms": "10%",
+                "Tracking & Profiling": "8%",
+                "Security Measures": "8%",
+                "Children's Privacy": "5%",
+                "Cross-Border Transfers": "4%",
+                "Transparency": "5%"
+            },
+            "gdpr_integration": {
+                "gdpr_collection": "gdpr_reference (59 chunks, 52 articles)",
+                "scoring_method": "Semantic similarity + coverage analysis",
+                "weight_in_final_score": "40%"
+            },
+            "combined_score": "60% LLM contextual + 40% GDPR compliance",
+            "advantages_over_regex": [
+                "Understands context and intent",
+                "Considers semantic meaning",
+                "Adapts to different writing styles",
+                "Provides evidence-backed reasoning",
+                "No false positives from keyword matching"
+            ]
+        }
+    })
+
+
+# Company comparison endpoint
+@app.post("/compare")
+async def compare_companies(request: ComparisonRequest):
+    """
+    Compare privacy practices across multiple companies.
+    
+    Returns comparison with rankings and scores.
+    """
+    try:
+        if len(request.companies) < 2:
+            raise HTTPException(
+                status_code=400,
+                detail="At least 2 companies required for comparison"
+            )
+        
+        result = analyzer.compare_companies_with_scores(
+            question=request.question,
+            companies=request.companies,
+            top_k=request.top_k
+        )
+        
+        if not result['success']:
+            raise HTTPException(status_code=404, detail=result.get('error', 'Comparison failed'))
+        
+        return JSONResponse(content=result)
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# Upload and process PDF endpoint
+@app.post("/upload")
+async def upload_pdf(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...)
+):
+    """
+    Upload a privacy policy PDF for processing.
+    
+    Note: This is a placeholder. Full implementation would:
+    1. Save the PDF
+    2. Extract text
+    3. Chunk the document
+    4. Generate embeddings
+    5. Upload to Qdrant
+    
+    For now, returns acknowledgment.
+    """
+    try:
+        # Validate file type
+        if not file.filename.endswith('.pdf'):
+            raise HTTPException(
+                status_code=400,
+                detail="Only PDF files are supported"
+            )
+        
+        # Generate unique filename
+        file_id = str(uuid.uuid4())
+        filename = f"{file_id}_{file.filename}"
+        file_path = UPLOAD_DIR / filename
+        
+        # Save file
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        
+        # In production, add background task to process the PDF
+        # background_tasks.add_task(process_pdf, file_path)
+        
+        return {
+            "success": True,
+            "message": "PDF uploaded successfully",
+            "file_id": file_id,
+            "filename": file.filename,
+            "status": "uploaded",
+            "note": "Processing pipeline not implemented yet. PDF saved for future processing."
+        }
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# Get analysis statistics endpoint
+@app.get("/stats")
+async def get_statistics():
+    """
+    Get database statistics.
+    
+    Returns information about indexed documents.
+    """
+    try:
+        companies = analyzer.rag.get_available_companies()
+        
+        # Get collection info from Qdrant
+        from qdrant_client import QdrantClient
+        import os
+        from dotenv import load_dotenv
+        
+        load_dotenv()
+        client = QdrantClient(
+            host=os.getenv("QDRANT_HOST", "localhost"),
+            port=int(os.getenv("QDRANT_PORT", 6333))
+        )
+        
+        collection_name = os.getenv("COLLECTION_NAME", "privacy_policies")
+        collection_info = client.get_collection(collection_name=collection_name)
+        
+        return {
+            "success": True,
+            "statistics": {
+                "total_companies": len(companies),
+                "companies": companies,
+                "total_chunks": collection_info.points_count,
+                "vector_dimension": collection_info.config.params.vectors.size,
+                "distance_metric": collection_info.config.params.vectors.distance.name
+            }
+        }
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# Batch analysis endpoint (analyze multiple companies at once)
+@app.post("/batch-analyze")
+async def batch_analyze(companies: List[str]):
+    """
+    Analyze multiple companies and return comparative statistics.
+    
+    Useful for generating reports across all companies.
+    """
+    try:
+        if len(companies) > 10:
+            raise HTTPException(
+                status_code=400,
+                detail="Maximum 10 companies allowed per batch"
+            )
+        
+        results = []
+        for company in companies:
+            analysis = analyzer.comprehensive_policy_analysis(
+                company_filter=company,
+                top_k=20
+            )
+            
+            if analysis['success']:
+                results.append({
+                    "company": company,
+                    "compliance_score": analysis['compliance']['overall_score'],
+                    "safety_rank": analysis['safety']['rank'],
+                    "grade": analysis['compliance']['grade'],
+                    "total_risks": analysis['risks']['total_detected'],
+                    "critical_risks": analysis['safety']['critical_risks'],
+                    "high_risks": analysis['safety']['high_risks']
+                })
+        
+        # Sort by compliance score
+        results.sort(key=lambda x: x['compliance_score'], reverse=True)
+        
+        return {
+            "success": True,
+            "total_analyzed": len(results),
+            "results": results,
+            "summary": {
+                "best_score": results[0]['compliance_score'] if results else 0,
+                "worst_score": results[-1]['compliance_score'] if results else 0,
+                "average_score": sum(r['compliance_score'] for r in results) / len(results) if results else 0
+            }
+        }
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
+#monitoring and loggs    
+@app.get("/monitoring/query-stats")
+async def get_query_statistics(last_n: int = 100):
+    """
+    Get query statistics from logs.
+    
+    Args:
+        last_n: Number of recent queries to analyze
+    """
+    try:
+        stats = query_logger_instance.get_query_stats(last_n)
+        return {
+            "success": True,
+            "stats": stats
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/monitoring/cache-stats")
+async def get_cache_stats():
+    """Get cache statistics."""
+    return {
+        "success": True,
+        "cache": response_cache.get_stats()
+    }
+
+
+@app.get("/monitoring/performance")
+async def get_performance_metrics(last_n: int = 100):
+    """
+    Get system performance metrics.
+    
+    Args:
+        last_n: Number of recent operations to analyze
+    """
+    try:
+        metrics = performance_monitor.get_performance_summary(last_n)
+        return {
+            "success": True,
+            "metrics": metrics
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/monitoring/evaluation")
+async def get_evaluation_summary():
+    """Get evaluation summary from tracked evaluations."""
+    try:
+        summary = evaluation_tracker.get_evaluation_summary()
+        return {
+            "success": True,
+            "summary": summary
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
+
+
+@app.post("/gdpr-check")
+async def quick_gdpr_check(request: GDPRCheckRequest):
+    """
+    Quick GDPR compliance check for a policy text snippet.
+    
+    Returns relevant GDPR articles and compliance notes.
+    Useful for checking individual policy clauses.
+    """
+    try:
+        if len(request.policy_text.strip()) < 20:
+            raise HTTPException(
+                status_code=400,
+                detail="Policy text too short (minimum 20 characters)"
+            )
+        
+        # Use GDPR checker directly
+        result = analyzer.gdpr_checker.quick_gdpr_check(
+            policy_text=request.policy_text,
+            top_k=request.top_k
+        )
+        
+        return JSONResponse(content={
+            "success": True,
+            "policy_excerpt": result['policy_excerpt'],
+            "relevant_gdpr_articles": result['relevant_gdpr_articles'],
+            "compliance_notes": result['compliance_notes'],
+            "total_articles": len(result['relevant_gdpr_articles'])
+        })
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/gdpr/article/{article_number}")
+async def get_gdpr_article(article_number: int):
+    """
+    Get full text and details of a specific GDPR article.
+    
+    Args:
+        article_number: GDPR article number (1-99)
+    """
+    try:
+        if article_number < 1 or article_number > 99:
+            raise HTTPException(
+                status_code=400,
+                detail="Article number must be between 1 and 99"
+            )
+        
+        # Search for the article in GDPR collection
+        from qdrant_client import QdrantClient
+        import os
+        
+        client = QdrantClient(
+            host=os.getenv("QDRANT_HOST", "localhost"),
+            port=int(os.getenv("QDRANT_PORT", 6333))
+        )
+        
+        # Scroll to find article
+        scroll_result = client.scroll(
+            collection_name="gdpr_reference",
+            scroll_filter={
+                "must": [
+                    {
+                        "key": "article_number",
+                        "match": {"value": article_number}
+                    }
+                ]
+            },
+            limit=10
+        )
+        
+        if not scroll_result[0]:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Article {article_number} not found"
+            )
+        
+        # Get first chunk (should be complete article or first part)
+        article_data = scroll_result[0][0].payload
+        
+        return JSONResponse(content={
+            "success": True,
+            "article_number": article_data['article_number'],
+            "article_title": article_data['article_title'],
+            "chapter_name": article_data['chapter_name'],
+            "text": article_data['text'],
+            "is_complete": article_data.get('is_complete_article', False),
+            "total_chunks": article_data.get('total_chunks', 1)
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
+
+@app.post("/complete-workflow")
+async def complete_workflow(company: str, top_k: int = 20):
+    """COMPLETE END-TO-END WORKFLOW"""
+    try:
+        api_logger.info(f"Running complete workflow for {company}")
+        
+        workflow_result = {
+            "company": company,
+            "workflow_steps": []
+        }
+        
+        # STEP 1: Analyze original policy
+        print(f"[DATA] Step 1: Analyzing {company} policy...")
+        analysis = analyzer.comprehensive_policy_analysis(
+            company_filter=company,
+            top_k=top_k
+        )
+        
+        if not analysis['success']:
+            raise HTTPException(status_code=404, detail="Company policy not found")
+        
+        workflow_result['workflow_steps'].append({
+            "step": 1,
+            "name": "Analysis",
+            "status": "complete"
+        })
+        
+        workflow_result['original_analysis'] = {
+            "overall_score": analysis['compliance']['llm_score'],
+            "grade": analysis['compliance']['grade'],
+            "gdpr_score": analysis['compliance']['gdpr_score']
+        }
+        
+        # CRITICAL FIX: Use score_result, not compliance
+        score_result = analysis.get('score_result', {
+            'overall_score': analysis['compliance']['llm_score'],
+            'grade': analysis['compliance']['grade'],
+            'category_scores': analysis['compliance']['category_scores']
+        })
+        
+        # STEP 2: Explain low scores
+        print(f"[NOTE] Step 2: Explaining scores...")
+        explanation = explainer.explain_score(
+            score_result,  # ← Changed from analysis['compliance']
+            company,
+            retrieve_evidence=True
+        )
+        
+        workflow_result['workflow_steps'].append({
+            "step": 2,
+            "name": "Explanation",
+            "status": "complete"
+        })
+        
+        workflow_result['explanation'] = {
+            "overall_explanation": explanation['overall_explanation'],
+            "key_findings": explanation['key_findings']
+        }
+        
+        # STEP 3: Generate recommendations
+        print(f"[TIP] Step 3: Generating recommendations...")
+        recommendations = recommender.generate_recommendations(
+            score_result,  # ← Changed from analysis['compliance']
+            explanation,
+            company
+        )
+        
+        workflow_result['workflow_steps'].append({
+            "step": 3,
+            "name": "Recommendations",
+            "status": "complete"
+        })
+        
+        # FIXED: Access keys that actually exist
+        workflow_result['recommendations'] = {
+            "total_risky_clauses": recommendations.get('total_risky_clauses', 0),
+            "critical_actions": recommendations.get('critical_actions', [])[:3],
+            "quick_wins": recommendations.get('quick_wins', [])
+        }
+        
+        # STEP 4: Generate improved policy
+        print(f"🔧 Step 4: Generating improved policy...")
+        
+        # Get original policy text
+        chunks = analyzer.rag.retriever.retrieve(
+            "privacy policy",
+            top_k=10,
+            company_filter=company
+        )
+        original_text = "\n\n".join([c['text'] for c in chunks[:5]])
+        
+        improved = policy_generator.generate_improved_policy(
+            original_policy=original_text,
+            recommendations=recommendations
+        )
+        
+        if not improved['success']:
+            workflow_result['workflow_steps'].append({
+                "step": 4,
+                "name": "Policy Generation",
+                "status": "failed",
+                "error": improved.get('error')
+            })
+        else:
+            workflow_result['workflow_steps'].append({
+                "step": 4,
+                "name": "Policy Generation",
+                "status": "complete"
+            })
+            
+            workflow_result['improved_policy'] = {
+                "sections": list(improved['improved_policy'].keys()),
+                "changes_made": len(improved['changes_made']),
+                "summary": improved['summary']
+            }
+            
+            # STEP 5: Score improved policy (simulate)
+            print(f"[DATA] Step 5: Scoring improved policy...")
+            
+            # Create mock improved chunks
+            improved_chunks = []
+            for section, text in improved['improved_policy'].items():
+                improved_chunks.append({
+                    'text': text,
+                    'company': f"{company}_improved",
+                    'chunk_id': f"improved_{section}"
+                })
+            
+            improved_score = analyzer.scorer.score_policy_chunks(improved_chunks)
+            
+            workflow_result['workflow_steps'].append({
+                "step": 5,
+                "name": "Score Improved Policy",
+                "status": "complete"
+            })
+            
+            workflow_result['improved_analysis'] = {
+                "overall_score": improved_score['overall_score'],
+                "grade": improved_score['grade']
+            }
+            
+            # STEP 6: Compare before/after
+            print(f"[CHECK] Step 6: Comparing versions...")
+            
+            comparison = {
+                "before_score": analysis['compliance']['llm_score'],
+                "after_score": improved_score['overall_score'],
+                "improvement": round(improved_score['overall_score'] - analysis['compliance']['llm_score'], 1),
+                "grade_change": f"{analysis['compliance']['grade']} → {improved_score['grade']}"
+            }
+            
+            workflow_result['workflow_steps'].append({
+                "step": 6,
+                "name": "Comparison",
+                "status": "complete"
+            })
+            
+            workflow_result['comparison'] = comparison
+        
+        # Final summary
+        workflow_result['summary'] = {
+            "steps_completed": len([s for s in workflow_result['workflow_steps'] if s['status'] == 'complete']),
+            "total_steps": 6,
+            "success": all(s['status'] == 'complete' for s in workflow_result['workflow_steps']),
+            "score_improvement": workflow_result.get('comparison', {}).get('improvement', 0)
+        }
+        
+        print(f"[OK] Complete workflow finished!\n")
+        
+        return JSONResponse(content={
+            "success": True,
+            "workflow": workflow_result
+        })
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        error_logger.error(f"Error in /complete-workflow: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+    
+@app.get("/gdpr/stats")
+async def get_gdpr_stats():
+    """
+    Get GDPR reference database statistics.
+    
+    Returns info about indexed GDPR articles.
+    """
+    try:
+        from qdrant_client import QdrantClient
+        import os
+        
+        client = QdrantClient(
+            host=os.getenv("QDRANT_HOST", "localhost"),
+            port=int(os.getenv("QDRANT_PORT", 6333))
+        )
+        
+        collection_info = client.get_collection(collection_name="gdpr_reference")
+        
+        # Get unique articles
+        scroll_result = client.scroll(
+            collection_name="gdpr_reference",
+            limit=100
+        )
+        
+        articles = set()
+        chapters = {}
+        
+        for point in scroll_result[0]:
+            articles.add(point.payload['article_number'])
+            chapter = point.payload['chapter_name']
+            chapters[chapter] = chapters.get(chapter, 0) + 1
+        
+        return JSONResponse(content={
+            "success": True,
+            "total_chunks": collection_info.points_count,
+            "total_articles": len(articles),
+            "total_chapters": len(chapters),
+            "chapters": chapters,
+            "vector_dimension": collection_info.config.params.vectors.size
+        })
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/generate-pdf-report")
+async def generate_pdf_report(
+    company: str,
+    top_k: int = 20,
+    include_comparison: bool = False
+):
+    """
+    Generate downloadable PDF report with complete analysis.
+    
+    Args:
+        company: Company name
+        top_k: Number of chunks to analyze
+        include_comparison: If True, includes before/after comparison
+    
+    Returns:
+        Downloadable PDF file
+    """
+    try:
+        api_logger.info(f"Generating PDF report for {company}")
+        
+        # Step 1: Analyze policy
+        print(f"[DATA] Step 1: Analyzing {company} policy...")
+        analysis = analyzer.comprehensive_policy_analysis(
+            company_filter=company,
+            top_k=top_k
+        )
+        
+        if not analysis['success']:
+            raise HTTPException(status_code=404, detail=f"Analysis failed: {analysis.get('error')}")
+        
+        # Step 2: Get explanation
+        print(f"[NOTE] Step 2: Generating explanation...")
+        explanation = explainer.explain_score(
+            analysis['compliance'],
+            company,
+            retrieve_evidence=False
+        )
+        
+        # Step 3: Get recommendations
+        print(f"[TIP] Step 3: Generating recommendations...")
+        recommendations = recommender.generate_recommendations(
+            analysis['compliance'],
+            explanation,
+            company
+        )
+        
+        # Step 4: Get comparison (if requested)
+        comparison_result = None
+        if include_comparison:
+            print(f"[CHECK] Step 4: Generating comparison...")
+            
+            # Get chunks for comparison
+            chunks = analyzer.rag.retriever.retrieve(
+                "privacy policy",
+                top_k=10,
+                company_filter=company
+            )
+            
+            if chunks:
+                # Generate improved policy
+                improved = policy_generator.generate_improved_policy(
+                    original_policy="\n\n".join([c['text'] for c in chunks[:5]]),
+                    recommendations=recommendations
+                )
+                
+                if improved['success']:
+                    # Score improved policy
+                    improved_chunks = [{
+                        'text': text,
+                        'company': f"{company}_improved",
+                        'chunk_id': f"improved_{section}"
+                    } for section, text in improved['improved_policy'].items()]
+                    
+                    improved_score = analyzer.scorer.score_policy_chunks(improved_chunks)
+                    
+                    # Create comparison
+                    comparison_result = {
+                        'before_score': analysis['compliance']['llm_score'],
+                        'after_score': improved_score['overall_score'],
+                        'overall_improvement': {
+                            'points': improved_score['overall_score'] - analysis['compliance']['llm_score'],
+                            'percentage': ((improved_score['overall_score'] - analysis['compliance']['llm_score']) / analysis['compliance']['llm_score'] * 100)
+                        },
+                        'grade_change': f"{analysis['compliance']['grade']} → {improved_score['grade']}",
+                        'change_summary': f"Score improved by {improved_score['overall_score'] - analysis['compliance']['llm_score']:.1f} points",
+                        'category_improvements': [
+                            {
+                                'category': cat,
+                                'before_score': analysis['compliance']['category_scores'][cat]['score'],
+                                'after_score': improved_score['category_scores'].get(cat, {}).get('score', 0),
+                                'change': improved_score['category_scores'].get(cat, {}).get('score', 0) - analysis['compliance']['category_scores'][cat]['score']
+                            }
+                            for cat in analysis['compliance']['category_scores'].keys()
+                        ]
+                    }
+        
+        # Step 5: Generate PDF
+        print(f"📄 Step 5: Generating PDF report...")
+        pdf_buffer = pdf_generator.generate_comprehensive_report(
+            company=company,
+            analysis_result=analysis,
+            recommendations=recommendations,
+            comparison=comparison_result
+        )
+        
+        # Return as downloadable file
+        filename = f"{company.replace(' ', '_')}_Privacy_Report_{datetime.now().strftime('%Y%m%d')}.pdf"
+        
+        print(f"   [OK] PDF generated: {filename}\n")
+        
+        return StreamingResponse(
+            pdf_buffer,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename={filename}"
+            }
+        )
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        error_logger.error(f"Error generating PDF report: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/download-sample-report")
+async def download_sample_report():
+    """
+    Download a sample report to see the format.
+    """
+    try:
+        # Create sample data
+        sample_analysis = {
+            'compliance': {
+                'llm_score': 65.5,
+                'gdpr_score': 55.2,
+                'combined_score': 61.8,
+                'grade': 'D (Poor)',
+                'category_scores': {
+                    'Data Collection': {
+                        'score': 70,
+                        'severity': 'MEDIUM',
+                        'reasoning': 'Collects extensive data without clear limitations',
+                        'evidence': 'We collect your name, email, browsing history...'
+                    },
+                    'Third-Party Sharing': {
+                        'score': 45,
+                        'severity': 'HIGH',
+                        'reasoning': 'Broad sharing with advertising partners',
+                        'evidence': 'We share information with third parties...'
+                    }
+                }
+            }
+        }
+        
+        sample_recommendations = {
+            'risky_clauses': [
+                {
+                    'clause_number': 1,
+                    'category': 'Third-Party Sharing',
+                    'score': 45,
+                    'severity': 'HIGH',
+                    'problematic_text': 'We share your information with advertising partners...',
+                    'why_risky': 'Lacks user control and granular consent',
+                    'potential_harm': 'Your data may be sold to multiple advertisers',
+                    'gdpr_violation': 'Article 6: Lawful basis unclear'
+                }
+            ],
+            'user_recommendations': {
+                'immediate_actions': [
+                    {
+                        'action': 'Review privacy settings',
+                        'how_to': 'Go to Settings → Privacy → Review all options'
+                    }
+                ],
+                'clause_by_clause_advice': [
+                    {
+                        'clause': 'Clause 1: Third-Party Sharing',
+                        'risk_level': 'HIGH',
+                        'what_you_should_do': 'Opt out of third-party data sharing',
+                        'how_to_protect_yourself': [
+                            '1. Go to Privacy Settings',
+                            '2. Disable third-party sharing'
+                        ]
+                    }
+                ]
+            },
+            'stakeholder_recommendations': {
+                'executive_summary': 'SIGNIFICANT IMPROVEMENTS NEEDED\nScore: 65.5/100',
+                'critical_fixes': [
+                    {
+                        'clause_number': 1,
+                        'category': 'Third-Party Sharing',
+                        'current_issue': 'Broad sharing without consent',
+                        'recommended_change': {
+                            'before': 'We may share your data...',
+                            'after': 'We only share with your explicit consent...'
+                        },
+                        'timeline': 'Immediate (0-30 days)',
+                        'estimated_score_improvement': '+15-20 points'
+                    }
+                ]
+            }
+        }
+        
+        pdf_buffer = pdf_generator.generate_comprehensive_report(
+            company="Sample Company",
+            analysis_result=sample_analysis,
+            recommendations=sample_recommendations
+        )
+        
+        return StreamingResponse(
+            pdf_buffer,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": "attachment; filename=Sample_Privacy_Report.pdf"
+            }
+        )
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# Run with: uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

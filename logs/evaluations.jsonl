@@ -1,0 +1,1 @@
+{"timestamp": "2025-10-25T18:56:17.554394", "type": "retrieval_quality", "query": "test", "num_chunks": 1, "companies_retrieved": ["Google"], "top_score": 0.89, "relevant_found": true, "feedback": null}
